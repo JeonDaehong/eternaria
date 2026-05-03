@@ -712,7 +712,7 @@ local smashClone  = {cd=0, CD=2.0, freeze=0, FREEZE=0.26}
 -- 영겁참 — 5연속 호 베기, 끊임없이 이어지는 느낌.
 local smashEternal= {cd=0, CD=2.6, state="idle", timer=0, angle=0, step=0,
                      GAP=0.08, FREEZE=0.13}
-local parry = {active=false, timer=0, cd=0, WINDOW=0.5, CD=1.0, angle=0}
+local parry = {active=false, timer=0, cd=0, WINDOW=0.5, CD=3.0, angle=0}
 local rproj = nil
 local RSPEED=720; local RRANGE=520; local RSIZE=52
 local dsh  = {active=false,timer=0,cd=0,imgT=0,vx=0,vy=0,CD=1.0,SPEED=1300,DUR=0.18}
@@ -857,7 +857,8 @@ local function tryParry(fromAngle, atX, atY)
     end
     parry.active = false
     parry.timer  = 0
-    parry.cd     = math.max(parry.cd, 0.7)
+    -- successful parry refunds the cooldown so chained reads stay rewarding.
+    parry.cd     = 0
     local px = atX or (pl.x + math.cos(fromAngle or 0)*30)
     local py = atY or (pl.y + math.sin(fromAngle or 0)*30)
     Fx.parryFlash((pl.x+px)*0.5, (pl.y+py)*0.5, fromAngle)
