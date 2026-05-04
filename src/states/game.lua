@@ -7,46 +7,50 @@ local Game = {}
 
 local W, H    = 1280, 720
 local WORLD_W = 3840
-local WORLD_H = 2160
+local WORLD_H = 720
+
+-- ── Side-scroll physics ──────────────────────────────────────────
+-- Bundled into a single local so Game.update only captures one upvalue
+-- for all of them (Lua caps upvalues per function at 60).
+local SS = {
+    GROUND_Y   = 720 - 80,  -- feet y when on ground (WORLD_H is 720)
+    GRAVITY    = 2400,       -- px/s²
+    JUMP_SPEED = 880,        -- initial upward speed on jump
+    MAX_JUMPS  = 2,          -- 2x jump
+    FALL_CAP   = 1800,       -- terminal velocity
+}
+-- legacy aliases used by file-scope code that doesn't need upvalues
+local GROUND_Y = SS.GROUND_Y
 
 -- ── Camera ───────────────────────────────────────────────────────
 local cam = {x=0, y=0}
 
--- ── Terrain ──────────────────────────────────────────────────────
+-- ── Terrain (side-scroll) ────────────────────────────────────────
+-- terrain.hills are far-background silhouettes drawn behind the action.
+-- terrain.tufts decorate the ground line in town. terrain.cobble +
+-- terrain.dark fill the dungeon floor / cave walls.
 local terrain = {kind="town", hills={}, path={}, tufts={}, dark={}, cobble={}}
 
 local function genTownTerrain()
     terrain.kind="town"
     terrain.hills={}; terrain.path={}; terrain.tufts={}; terrain.dark={}; terrain.cobble={}
-    -- density scales with world area so a tiny town isn't visually overcrowded
-    local areaScale = (WORLD_W * WORLD_H) / (3840 * 2160)
-    local segs = math.max(8, math.floor(WORLD_W/200))
-    local py = WORLD_H*0.55 + math.random()*WORLD_H*0.10
-    for i = 0, segs do
-        local px = i*(WORLD_W/segs)
-        py = py+(math.random()-0.5)*math.min(180, WORLD_H*0.18)
-        py = math.max(120, math.min(WORLD_H-120, py))
-        terrain.path[#terrain.path+1] = {px, py}
-    end
-    local nHills = math.max(5,  math.floor(26  * areaScale + 4))
-    local nDark  = math.max(8,  math.floor(45  * areaScale + 5))
-    local nTufts = math.max(80, math.floor(420 * areaScale + 30))
+    local nHills = math.max(4, math.floor(WORLD_W/280))
+    local nTufts = math.max(40, math.floor(WORLD_W/14))
     for _ = 1, nHills do
         terrain.hills[#terrain.hills+1] = {
-            x=120+math.random()*(WORLD_W-240), y=140+math.random()*(WORLD_H-280),
-            rx=80+math.random()*150, ry=50+math.random()*90, t=math.random(),
-        }
-    end
-    for _ = 1, nDark do
-        terrain.dark[#terrain.dark+1] = {
-            x=math.random()*WORLD_W, y=math.random()*WORLD_H,
-            rx=45+math.random()*90, ry=26+math.random()*54,
+            x  = math.random()*WORLD_W,
+            y  = GROUND_Y - 50 - math.random()*120,
+            rx = 130 + math.random()*200,
+            ry = 50  + math.random()*70,
+            t  = math.random(),
         }
     end
     for _ = 1, nTufts do
         terrain.tufts[#terrain.tufts+1] = {
-            x=math.random()*WORLD_W, y=math.random()*WORLD_H,
-            s=4+math.random()*10, a=0.22+math.random()*0.55,
+            x = math.random()*WORLD_W,
+            y = GROUND_Y - 2 + math.random()*8,
+            s = 4 + math.random()*8,
+            a = 0.32 + math.random()*0.50,
         }
     end
 end
@@ -54,17 +58,24 @@ end
 local function genDungeonTerrain()
     terrain.kind="dungeon"
     terrain.hills={}; terrain.path={}; terrain.tufts={}; terrain.dark={}; terrain.cobble={}
-    -- scattered cobble pixels and dark patches for stone-floor feel
-    for _ = 1, 320 do
-        terrain.cobble[#terrain.cobble+1] = {
-            x=math.random()*WORLD_W, y=math.random()*WORLD_H,
-            s=4+math.floor(math.random()*4)*2, a=0.18+math.random()*0.35,
+    -- distant cave walls (dark silhouettes behind the gameplay plane)
+    local nDark = math.max(4, math.floor(WORLD_W/300))
+    for _ = 1, nDark do
+        terrain.dark[#terrain.dark+1] = {
+            x  = math.random()*WORLD_W,
+            y  = GROUND_Y - 120 - math.random()*150,
+            rx = 110 + math.random()*180,
+            ry = 70  + math.random()*70,
         }
     end
-    for _ = 1, 80 do
-        terrain.dark[#terrain.dark+1] = {
-            x=math.random()*WORLD_W, y=math.random()*WORLD_H,
-            rx=80+math.random()*140, ry=40+math.random()*80,
+    -- scattered cobble pebbles on the floor
+    local nCobble = math.max(60, math.floor(WORLD_W/8))
+    for _ = 1, nCobble do
+        terrain.cobble[#terrain.cobble+1] = {
+            x = math.random()*WORLD_W,
+            y = GROUND_Y + 4 + math.random()*(WORLD_H-GROUND_Y-8),
+            s = 4 + math.floor(math.random()*4)*2,
+            a = 0.20 + math.random()*0.40,
         }
     end
 end
@@ -267,7 +278,7 @@ end
 -- ui.open is nil during gameplay; while open the game is paused.
 local ui = {
     open      = nil,   -- nil | "inventory" | "skills" | "stats" | "scroll_skill" | "scroll_variant"
-    skillSlot = nil,   -- "Q" | "W" | "E" — which slot is being edited
+    skillSlot = nil,   -- "Q" | "W" | "E" | "R" — which slot is being edited
     -- click hit-rects rebuilt by each menu draw, keyed per overlay
     skillRects   = {slots={}, list={}},
     invRects     = {},
@@ -313,6 +324,30 @@ local function skillThumb(id)
     return _skillThumbCache[id]
 end
 
+-- Player idle animation (5-frame strip in assets/sprites/c_idle.png).
+-- Source frames are 480x480; we draw scaled down. Lazy-loaded once.
+local PL_IDLE_PATH    = "assets/sprites/c_idle.png"
+local PL_IDLE_FRAMES  = 5
+local PL_IDLE_FPS     = 6        -- ~0.83 s per loop (gentle breathing)
+local PL_IDLE_HEIGHT  = 64       -- on-screen height in px
+local _plIdleImg, _plIdleQuads, _plIdleFW, _plIdleFH
+local function playerIdleSprite()
+    if _plIdleImg ~= nil then return _plIdleImg end
+    local ok, im = pcall(love.graphics.newImage, PL_IDLE_PATH)
+    if not ok or not im then _plIdleImg = false; return false end
+    im:setFilter("linear", "linear")
+    local iw, ih = im:getDimensions()
+    _plIdleFW = math.floor(iw / PL_IDLE_FRAMES)
+    _plIdleFH = ih
+    _plIdleQuads = {}
+    for i = 0, PL_IDLE_FRAMES - 1 do
+        _plIdleQuads[i+1] = love.graphics.newQuad(
+            i*_plIdleFW, 0, _plIdleFW, _plIdleFH, iw, ih)
+    end
+    _plIdleImg = im
+    return im
+end
+
 local inventory = {}  -- list of {id=, count=}
 
 local portals = {}       -- {x,y,r,target={area=,key=,floor=},label=,palette=}
@@ -332,10 +367,14 @@ local ROOM_NAMES = {
 local SIDE_ROOM_TYPES = {"combat","trap","merchant","event","special"}
 
 -- ── Player ───────────────────────────────────────────────────────
+-- facing is constrained to {0, math.pi} (right / left). All cone/line/
+-- projectile math from the top-down build still works because sin(0) =
+-- sin(pi) = 0, so "directional" attacks become naturally horizontal.
 local pl = {
     x=0, y=0, vx=0, vy=0, speed=460, size=16, facing=0,
     hp=5, maxHp=5, invTimer=0, dead=false, deathTimer=0,
     dustT=0,
+    onGround=true, jumpsLeft=SS.MAX_JUMPS,
 }
 
 -- ── Enemies (disabled for boss fight) ────────────────────────────
@@ -366,9 +405,12 @@ end
 local boss = nil
 
 local function spawnBoss()
+    -- size matches the SPR_BOSS half-height (14 rows × scale 6 / 2 = 42)
+    -- so the sprite bottom lands exactly on GROUND_Y.
+    local size = 42
     boss = {
-        x=WORLD_W/2+320, y=WORLD_H/2,
-        vx=0, vy=0, hp=60, maxHp=60, size=38,
+        x=WORLD_W*0.75, y=GROUND_Y - size,
+        vx=0, vy=0, hp=60, maxHp=60, size=size,
         hitTimer=0, state="intro", timer=1.8,
         phase=1, angle=math.pi,
         projs={}, orbitAngle=0, orbitDir=1,
@@ -574,33 +616,29 @@ local function checkRadius(cx, cy, innerR, outerR, power, hitSet)
 end
 
 -- ── Helpers ──────────────────────────────────────────────────────
+-- Side-scroll: facing is left/right only. Updated when an arrow key is
+-- held; otherwise we keep the last facing so attacks fired without a
+-- direction press still go where the player was last looking.
 local function aimAngle()
-    local mx,my=Screen.mouse()
-    return math.atan2((my+cam.y)-pl.y, (mx+cam.x)-pl.x)
+    if Input.isDown("right") then return 0 end
+    if Input.isDown("left")  then return math.pi end
+    return pl.facing
 end
 
+-- Ahead-of-player point. Used by skills that historically clicked at
+-- the cursor (X-cross, etc.) — they now pin to a fixed forward distance.
 local function aimPoint()
-    local mx,my=Screen.mouse()
-    return mx+cam.x, my+cam.y
+    return pl.x + math.cos(pl.facing)*180, pl.y
 end
 
+-- Horizontal-only movement. Returns (mvx, 0) so all downstream code
+-- that scaled by mvy stays a no-op. Up arrow is reserved for jumping
+-- and is consumed in keypressed, not here.
 local function getMovement()
-    local mvx,mvy=0,0
-    if love.mouse.isDown(2) then
-        local rmx,rmy=Screen.mouse()
-        local dx=(rmx+cam.x)-pl.x; local dy=(rmy+cam.y)-pl.y
-        local dist=math.sqrt(dx*dx+dy*dy)
-        if dist>8 then mvx,mvy=dx/dist,dy/dist end
-    end
-    if Input.isDown("left")  then mvx=mvx-1 end
-    if Input.isDown("right") then mvx=mvx+1 end
-    if Input.isDown("up")    then mvy=mvy-1 end
-    if Input.isDown("down")  then mvy=mvy+1 end
-    if mvx~=0 or mvy~=0 then
-        local l=math.sqrt(mvx*mvx+mvy*mvy)
-        if l>0 then mvx,mvy=mvx/l,mvy/l end
-    end
-    return mvx, mvy
+    local mvx = 0
+    if Input.isDown("left")  then mvx = mvx - 1 end
+    if Input.isDown("right") then mvx = mvx + 1 end
+    return mvx, 0
 end
 
 -- ── Skill tables ─────────────────────────────────────────────────
@@ -874,6 +912,22 @@ local function doDash()
     dsh.active=true; dsh.timer=dsh.DUR; dsh.cd=dsh.CD; dsh.imgT=0
     dsh.vx=dx*dsh.SPEED; dsh.vy=dy*dsh.SPEED
     Fx.dashBurst(pl.x,pl.y,math.atan2(dy,dx))
+end
+
+-- Side-scroll jump (Up arrow / Space). Allows a single mid-air jump for
+-- a total of SS.MAX_JUMPS = 2 before touching ground again.
+local function doJump()
+    if pl.dead then return end
+    -- block jumping during big locked-in attack states so jumps don't
+    -- visually fight horizontal-lunge skills
+    if qsk.lunging or smashStomp.dashing or esk.active then return end
+    if (pl.jumpsLeft or 0) <= 0 then return end
+    pl.vy        = -SS.JUMP_SPEED
+    pl.jumpsLeft = pl.jumpsLeft - 1
+    pl.onGround  = false
+    -- launch puff at feet
+    Fx.runDust(pl.x-8, pl.y + pl.size*0.4, -160, -40)
+    Fx.runDust(pl.x+8, pl.y + pl.size*0.4,  160, -40)
 end
 
 -- ── 강타 base + variants ─────────────────────────────────────────
@@ -1212,11 +1266,11 @@ local function doSmash()
 end
 
 -- ── Skill registry & loadout ────────────────────────────────────
--- All four skills are available to learn; the player picks 3 of 4 to bind
--- to the Q / W / E slots via the skill menu (K). The R slot is locked.
+-- All five skills are available to learn; the player picks 4 of 5 to
+-- bind to the Q / W / E / R slots via the skill menu (K).
 local SKILLS = {
     {id="dash",   label="돌진",      desc="앞으로 빠르게 돌진하며 적을 베어버린다.",      col={0.30,0.72,1.00}},
-    {id="xcross", label="X자 베기",  desc="커서 위치에 X자를 그리며 두 번 베어 가른다.", col={1.00,0.70,0.18}},
+    {id="xcross", label="X자 베기",  desc="앞쪽에 X자를 그리며 두 번 베어 가른다.",       col={1.00,0.70,0.18}},
     {id="spin",   label="휘두르기",  desc="주위를 두 번 360° 회전 베기로 휩쓸어버린다.", col={0.70,0.28,1.00}},
     {id="rmoon",  label="반월파",    desc="번개를 두른 반월 베기를 멀리 발사한다.",       col={0.55,0.82,1.00}},
     {id="smash",  label="강타",      desc="전방에 묵직한 횡베기를 한 번 크게 후린다.",    col={1.00,0.50,0.18}},
@@ -1224,7 +1278,7 @@ local SKILLS = {
 local SKILLS_BY_ID = {}
 for _,s in ipairs(SKILLS) do SKILLS_BY_ID[s.id] = s end
 
-local loadout = {Q=nil, W=nil, E=nil}  -- R slot is locked for now
+local loadout = {Q=nil, W=nil, E=nil, R=nil}
 
 local function skillCd(id)
     if     id == "dash"   then return qsk.cd, qsk.CD
@@ -1245,7 +1299,7 @@ local function skillCd(id)
 end
 
 local function assignSkill(slot, skillId)
-    if slot ~= "Q" and slot ~= "W" and slot ~= "E" then return end
+    if slot ~= "Q" and slot ~= "W" and slot ~= "E" and slot ~= "R" then return end
     -- if the skill is already in another slot, free that slot first
     for s, id in pairs(loadout) do
         if id == skillId and s ~= slot then loadout[s] = nil end
@@ -1304,8 +1358,8 @@ local function updateBoss(dt)
     end
 
     if b.dead then
-        b.vx=b.vx*0.88; b.vy=b.vy*0.88
-        b.x=b.x+b.vx*dt; b.y=b.y+b.vy*dt
+        b.vx=b.vx*0.88; b.vy=0
+        b.x=b.x+b.vx*dt; b.y=GROUND_Y - b.size
         b.deathTimer=b.deathTimer-dt
         if math.random()<dt*6 then
             Fx.deathBurst(b.x+(math.random()-0.5)*50, b.y+(math.random()-0.5)*50)
@@ -1319,9 +1373,9 @@ local function updateBoss(dt)
     if (b.stun or 0) > 0 then
         b.stun = b.stun - dt
         b.vx = b.vx * 0.88
-        b.vy = b.vy * 0.88
+        b.vy = 0
         b.x  = math.max(b.size+90, math.min(WORLD_W-b.size-90, b.x+b.vx*dt))
-        b.y  = math.max(b.size+90, math.min(WORLD_H-b.size-90, b.y+b.vy*dt))
+        b.y  = GROUND_Y - b.size
         b.hitTimer = math.max(0, b.hitTimer-dt)
         return
     end
@@ -1329,6 +1383,10 @@ local function updateBoss(dt)
     local dx=pl.x-b.x; local dy=pl.y-b.y
     local dist=math.sqrt(dx*dx+dy*dy)
     local toPlayer=math.atan2(dy,dx)
+    -- Horizontal-only aim. Used for movement (approach/retreat/dash) so
+    -- the boss tracks the player along the ground instead of flying up
+    -- at a jumping player. Projectile aiming still uses real toPlayer.
+    local toPlayerH = (dx>=0) and 0 or math.pi
     b.hitTimer=math.max(0,b.hitTimer-dt)
     b.spinAngle=b.spinAngle+dt*(2.8+(b.phase-1)*1.4)
     b.timer=b.timer-dt
@@ -1367,19 +1425,19 @@ local function updateBoss(dt)
 
     elseif b.state=="approach" then
         local spd=195+(b.phase-1)*55
-        b.vx=b.vx*0.88+math.cos(toPlayer)*spd*0.18
-        b.vy=b.vy*0.88+math.sin(toPlayer)*spd*0.18
+        b.vx=b.vx*0.88+math.cos(toPlayerH)*spd*0.18
+        b.vy=0
         if dist<260 or b.timer<=0 then b.state="idle"; b.timer=0.25+math.random()*0.2 end
 
     elseif b.state=="windup" then
         -- pre-attack tell: pull back from player + glow purple
         local pull = 320
         b.vx = b.vx*0.86 - math.cos(b.dashAngle)*pull*dt
-        b.vy = b.vy*0.86 - math.sin(b.dashAngle)*pull*dt
+        b.vy = 0
         b.parryGlow = math.max(b.parryGlow or 0, 0.5)
         b.timer = b.timer - dt
         if b.timer <= 0 then
-            b.dashAngle = math.atan2(pl.y-b.y, pl.x-b.x)  -- re-aim at impact
+            b.dashAngle = toPlayerH  -- horizontal commit
             if b.windupKind == "dash" then
                 b.state="dash"; b.timer=0.18
             else
@@ -1388,26 +1446,27 @@ local function updateBoss(dt)
         end
 
     elseif b.state=="strafe" then
-        b.orbitAngle=b.orbitAngle+b.orbitDir*dt*(2.2+(b.phase-1)*0.9)
-        local td=260-(b.phase==2 and 40 or 0)
-        local tx=pl.x+math.cos(b.orbitAngle)*td; local ty=pl.y+math.sin(b.orbitAngle)*td
-        b.vx=b.vx*0.88+(tx-b.x)*0.22
-        b.vy=b.vy*0.88+(ty-b.y)*0.22
+        -- side-scroll: "strafe" becomes a back-and-forth shuffle that
+        -- stays roughly broadside of the player while spitting projectiles.
+        b.orbitAngle = b.orbitAngle + b.orbitDir*dt*(2.2+(b.phase-1)*0.9)
+        local td = 260-(b.phase==2 and 40 or 0)
+        local tx = pl.x + math.cos(b.orbitAngle)*td
+        b.vx = b.vx*0.88 + (tx-b.x)*0.22
+        b.vy = 0
         if math.random()<dt*(1.8+(b.phase-1)) then fireBossProj(toPlayer,1) end
         if b.timer<=0 then b.state="idle"; b.timer=0.2 end
 
     elseif b.state=="dash" then
         local dspd=1500+(b.phase-1)*350
-        b.vx=math.cos(b.dashAngle)*dspd; b.vy=math.sin(b.dashAngle)*dspd
+        b.vx=math.cos(b.dashAngle)*dspd; b.vy=0
         b.trailT=b.trailT-dt
         if b.trailT<=0 then b.trailT=0.012; Fx.afterimage(b.x,b.y,b.size,0.75,0.08,0.08) end
         if pl.invTimer<=0 and not pl.dead and dist<b.size+pl.size+8 then
-            local hitAngle = math.atan2(dy,dx)        -- player→boss direction
+            local hitAngle = math.atan2(dy,dx)
             if tryParry(math.atan2(-dy,-dx), b.x, b.y) then
-                -- bounce boss back along dash, stun, end state
                 local kb = 700
                 b.vx = -math.cos(b.dashAngle)*kb
-                b.vy = -math.sin(b.dashAngle)*kb
+                b.vy = 0
                 b.dashCount = 0
                 b.state="idle"; b.timer=0.4
                 stunBoss(1.0)
@@ -1419,14 +1478,17 @@ local function updateBoss(dt)
         elseif b.timer<=0 then
             b.dashCount=b.dashCount-1
             if b.dashCount>0 then
-                b.dashAngle=math.atan2(pl.y-b.y,pl.x-b.x)+(math.random()-0.5)*0.4; b.timer=0.14
+                -- recommit horizontal direction toward whichever side the
+                -- player is now on, with a small jitter for variety.
+                b.dashAngle = ((pl.x>b.x) and 0 or math.pi) + (math.random()-0.5)*0.10
+                b.timer=0.14
             else
                 b.vx=0; b.vy=0; b.state="idle"; b.timer=0.5
             end
         end
 
     elseif b.state=="burst" then
-        b.vx=b.vx*0.80; b.vy=b.vy*0.80
+        b.vx=b.vx*0.80; b.vy=0
         if b.timer<=0 then
             local count=7+(b.phase-1)*2
             for i=0,count-1 do
@@ -1438,15 +1500,14 @@ local function updateBoss(dt)
 
     elseif b.state=="slam" then
         local sspd=1100+(b.phase-1)*200
-        b.vx=math.cos(b.dashAngle)*sspd; b.vy=math.sin(b.dashAngle)*sspd
+        b.vx=math.cos(b.dashAngle)*sspd; b.vy=0
         b.trailT=b.trailT-dt
         if b.trailT<=0 then b.trailT=0.018; Fx.afterimage(b.x,b.y,b.size,0.75,0.08,0.08) end
         if b.timer<=0 or dist<b.size+pl.size+14 then
             if dist<240 and pl.invTimer<=0 and not pl.dead and tryParry(toPlayer+math.pi, b.x, b.y) then
-                -- parried slam — bounce boss away, stun, skip damage burst
                 local kb = 600
                 b.vx = -math.cos(b.dashAngle)*kb
-                b.vy = -math.sin(b.dashAngle)*kb
+                b.vy = 0
                 stunBoss(1.0)
                 b.state="idle"; b.timer=0.6
             else
@@ -1461,13 +1522,14 @@ local function updateBoss(dt)
 
     elseif b.state=="retreat" then
         local spd=320+(b.phase-1)*80
-        b.vx=b.vx*0.88-math.cos(toPlayer)*spd*0.18
-        b.vy=b.vy*0.88-math.sin(toPlayer)*spd*0.18
+        b.vx=b.vx*0.88-math.cos(toPlayerH)*spd*0.18
+        b.vy=0
         if b.timer<=0 then b.state="idle"; b.timer=0.25 end
     end
 
     b.x=math.max(b.size+90, math.min(WORLD_W-b.size-90, b.x+b.vx*dt))
-    b.y=math.max(b.size+90, math.min(WORLD_H-b.size-90, b.y+b.vy*dt))
+    b.y=GROUND_Y - b.size  -- ground lock
+    b.vy=0
 end
 
 -- ── Enemy projectiles (simple red orbs) ─────────────────────────
@@ -1483,17 +1545,20 @@ local function spawnEnemyProj(ex, ey, angle, speed)
 end
 
 -- ── Room loader ──────────────────────────────────────────────────
+-- Side-scroll: y here is the FOOT line (typically GROUND_Y). The
+-- enemy's body-center y is foot - size so its sprite (drawn centered)
+-- lands with feet on the ground.
 local function spawnEnemyAt(x, y, opts)
     opts = opts or {}
+    local size = opts.size or (16+math.floor(math.random()*8))
     local e = {
-        x=x, y=y, vx=0, vy=0, speed=opts.speed or (44+math.random()*54),
-        size=opts.size or (16+math.floor(math.random()*8)),
+        x=x, y=y - size, vx=0, vy=0, speed=opts.speed or (44+math.random()*54),
+        size=size,
         hp=opts.hp or 3, maxHp=opts.hp or 3,
-        hitTimer=0, dead=false, respawn=999, -- no respawn in rooms
+        hitTimer=0, dead=false, respawn=999,
         wAngle=math.random()*math.pi*2, wTimer=0,
         special=opts.special or false,
         spriteScale=opts.spriteScale or 4,
-        -- attack state machine: idle | telegraph | lunge | shoot | melee | recover
         atk = {state="idle", timer=0, cd=1.0+math.random()*1.5,
                kind=nil, angle=0, parryable=false},
         parryGlow = 0,
@@ -1551,25 +1616,42 @@ loadRoom = function(area, key, floor)
     game.portalCD= 0.50
     game.eventMsg= nil
 
-    -- per-area world bounds: town fits one screen; dungeon stays large
+    -- side-scroll: world is always one-screen tall, length varies by room.
+    -- The ground line (GROUND_Y) is fixed; everything walkable rests on it.
+    WORLD_H = 720
     if area == "town" then
-        WORLD_W, WORLD_H = 1280, 720
+        WORLD_W = 2400
+    elseif key == "boss" then
+        WORLD_W = 3200
+    elseif key == "entry" then
+        WORLD_W = 3200
     else
-        WORLD_W, WORLD_H = 3840, 2160
+        WORLD_W = 4000
     end
 
-    -- player spawn (entering from south side of map)
-    pl.x = WORLD_W/2
-    pl.y = (area == "town") and WORLD_H*0.78 or (WORLD_H - 320)
+    -- player always spawns on the ground; entry side depends on room.
+    pl.x = (area == "town") and WORLD_W*0.18 or (WORLD_W*0.10)
+    pl.y = GROUND_Y - pl.size
     pl.vx, pl.vy = 0, 0
     pl.invTimer = 0.6
-    cam.x = pl.x - W/2; cam.y = pl.y - H/2
+    pl.onGround = true
+    pl.jumpsLeft = SS.MAX_JUMPS
+    pl.facing = 0  -- enter facing right
+    cam.x = math.max(0, math.min(WORLD_W-W, pl.x - W/2))
+    cam.y = 0
+
+    -- per-entity y so the SPRITE BOTTOM ends up on GROUND_Y. Sprites in
+    -- this game are drawn centered at their entity y, so we sink the y
+    -- by half the sprite's display height.
+    local NPC_Y    = GROUND_Y - 16   -- SPR_NPC is 8 rows × scale 4 → 32 tall
+    local PORTAL_Y = GROUND_Y - 28   -- SPR_PORTAL is 8 rows × scale 7 → 56 tall
 
     if area == "town" then
         genTownTerrain()
-        addPortal(WORLD_W/2, 320, {area="dungeon",key="entry",floor=1}, "지하 던전 입구", PAL_PORTAL_PURPLE)
-        npcs[#npcs+1] = {x=WORLD_W/2-260, y=WORLD_H/2-60, sprite=SPR_NPC, palette=PAL_NPC, label="여관주인"}
-        npcs[#npcs+1] = {x=WORLD_W/2+260, y=WORLD_H/2-60, sprite=SPR_NPC, palette=PAL_NPC, label="대장장이"}
+        addPortal(WORLD_W*0.85, PORTAL_Y, {area="dungeon",key="entry",floor=1},
+                  "지하 던전 입구", PAL_PORTAL_PURPLE)
+        npcs[#npcs+1] = {x=WORLD_W*0.40, y=NPC_Y, sprite=SPR_NPC, palette=PAL_NPC, label="여관주인"}
+        npcs[#npcs+1] = {x=WORLD_W*0.60, y=NPC_Y, sprite=SPR_NPC, palette=PAL_NPC, label="대장장이"}
         return
     end
 
@@ -1577,68 +1659,78 @@ loadRoom = function(area, key, floor)
     genDungeonTerrain()
 
     if key == "entry" then
-        -- 3 random side rooms + boss + town return
         local pool = {}
         for _,t in ipairs(SIDE_ROOM_TYPES) do pool[#pool+1] = t end
         for i = 1, 3 do
             local idx = math.random(#pool)
             local t   = table.remove(pool, idx)
-            local px  = WORLD_W*0.30 + (i-1)*(WORLD_W*0.20)
-            addPortal(px, WORLD_H*0.40, {area="dungeon",key=t}, ROOM_NAMES[t], PAL_PORTAL_BLUE)
+            local px  = WORLD_W*0.28 + (i-1)*(WORLD_W*0.18)
+            addPortal(px, PORTAL_Y, {area="dungeon",key=t}, ROOM_NAMES[t], PAL_PORTAL_BLUE)
         end
-        addPortal(WORLD_W/2, 240, {area="dungeon",key="boss"}, "보스의 방", PAL_PORTAL_GOLD)
-        addPortal(WORLD_W/2, WORLD_H-220, {area="town",key="town"}, "마을 귀환", PAL_PORTAL_PURPLE)
+        addPortal(WORLD_W*0.92, PORTAL_Y, {area="dungeon",key="boss"},
+                  "보스의 방", PAL_PORTAL_GOLD)
+        addPortal(WORLD_W*0.06, PORTAL_Y, {area="town",key="town"},
+                  "마을 귀환", PAL_PORTAL_PURPLE)
 
     elseif key == "combat" then
         local n = 4 + game.floor
         for i = 1, n do
-            local a = math.random()*math.pi*2
-            local r = 240 + math.random()*260
-            enemies[#enemies+1] = spawnEnemyAt(WORLD_W/2+math.cos(a)*r, WORLD_H/2+math.sin(a)*r,
+            local px = WORLD_W*0.40 + (i-1)*180 + math.random()*60
+            enemies[#enemies+1] = spawnEnemyAt(px, GROUND_Y,
                 {hp=3+math.floor(game.floor/2)})
         end
-        -- back portal appears once cleared (handled in update)
 
     elseif key == "trap" then
-        -- placeholder spike zones; player takes damage if standing in them
+        -- spike strips along the floor; jump over them
         for i = 1, 6 do
             hazards[#hazards+1] = {
-                x = 400 + math.random()*(WORLD_W-800),
-                y = 400 + math.random()*(WORLD_H-800),
-                r = 70 + math.random()*40,
+                x = 380 + (i-1)*(WORLD_W-760)/5 + math.random()*40,
+                y = GROUND_Y - 6,
+                r = 70 + math.random()*30,
                 dmg = 1, t = math.random()*math.pi*2,
             }
         end
-        addPortal(WORLD_W/2, 280, {area="dungeon",key="entry"}, "복귀", PAL_PORTAL_PURPLE)
+        addPortal(WORLD_W*0.92, PORTAL_Y, {area="dungeon",key="entry"},
+                  "복귀", PAL_PORTAL_PURPLE)
 
     elseif key == "merchant" then
-        npcs[#npcs+1] = {x=WORLD_W/2, y=WORLD_H/2, sprite=SPR_NPC, palette=PAL_NPC, label="떠돌이 상인"}
-        addPortal(WORLD_W/2, 280, {area="dungeon",key="entry"}, "복귀", PAL_PORTAL_PURPLE)
+        npcs[#npcs+1] = {x=WORLD_W*0.50, y=NPC_Y, sprite=SPR_NPC, palette=PAL_NPC, label="떠돌이 상인"}
+        addPortal(WORLD_W*0.92, PORTAL_Y, {area="dungeon",key="entry"},
+                  "복귀", PAL_PORTAL_PURPLE)
 
     elseif key == "event" then
         game.eventMsg = "오래된 제단이 있다. 무언가 속삭이는 듯하다..."
-        addPortal(WORLD_W/2, 280, {area="dungeon",key="entry"}, "복귀", PAL_PORTAL_PURPLE)
+        addPortal(WORLD_W*0.92, PORTAL_Y, {area="dungeon",key="entry"},
+                  "복귀", PAL_PORTAL_PURPLE)
 
     elseif key == "special" then
-        enemies[#enemies+1] = spawnEnemyAt(WORLD_W/2, WORLD_H/2-100,
+        enemies[#enemies+1] = spawnEnemyAt(WORLD_W*0.65, GROUND_Y,
             {hp=10+game.floor*3, size=26, special=true, spriteScale=6, speed=70})
-        -- back portal appears on clear
 
     elseif key == "boss" then
         spawnBoss()
         boss.hp = boss.maxHp + (game.floor-1)*20
         boss.maxHp = boss.hp
-        -- next-floor portal appears on victory
     end
 end
 
 -- ── State ────────────────────────────────────────────────────────
 function Game.enter()
     pl.hp=pl.maxHp; pl.dead=false; pl.deathTimer=0; pl.facing=0
+    pl.onGround=true; pl.jumpsLeft=SS.MAX_JUMPS; pl.vx=0; pl.vy=0
     game.floor = 1
     -- starting items
     inventory = { {id="scroll", count=100}, {id="scroll2", count=100} }
-    love.mouse.setVisible(false)
+    -- default skill loadout so the game is playable on first launch;
+    -- the player can still rebind freely from the K menu.
+    if not (loadout.Q or loadout.W or loadout.E or loadout.R) then
+        loadout.Q = "dash"
+        loadout.W = "xcross"
+        loadout.E = "spin"
+        loadout.R = "smash"
+    end
+    -- side-scroll uses keyboard for combat; mouse is needed for menus.
+    love.mouse.setVisible(true)
     loadRoom("town", "town", 1)
 end
 
@@ -1658,14 +1750,16 @@ function Game.update(dt)
     if pl.dead then
         pl.deathTimer=pl.deathTimer-dt
         if pl.deathTimer<=0 then
-            pl.x=WORLD_W/2; pl.y=WORLD_H/2+180
+            pl.x=WORLD_W/2; pl.y=GROUND_Y - pl.size
             pl.vx=0; pl.vy=0; pl.hp=pl.maxHp; pl.dead=false; pl.invTimer=1.8
+            pl.onGround=true; pl.jumpsLeft=SS.MAX_JUMPS
         end
         updateBoss(dt); Fx.update(dt); return
     end
     pl.invTimer=math.max(0,pl.invTimer-dt)
+    -- side-scroll: facing only updates when an arrow key is held.
     pl.facing=aimAngle()
-    -- parry locks facing so the shield doesn't spin when the mouse moves
+    -- parry locks facing so the shield doesn't spin
     if parry.active then pl.facing = parry.angle end
 
     if qsk.lunging then
@@ -1906,24 +2000,57 @@ function Game.update(dt)
         rsk.casting=rsk.casting-dt
 
     else
-        local mvx,mvy=getMovement(); pl.vx=mvx*pl.speed; pl.vy=mvy*pl.speed
-        if mvx ~= 0 or mvy ~= 0 then
+        local mvx,mvy=getMovement(); pl.vx=mvx*pl.speed
+        -- (vy is governed by gravity below — never overwritten in free move)
+        if mvx ~= 0 and pl.onGround then
             pl.dustT = pl.dustT - dt
             if pl.dustT <= 0 then
                 pl.dustT = 0.055
-                Fx.runDust(pl.x, pl.y + pl.size*0.5, pl.vx, pl.vy)
+                Fx.runDust(pl.x, pl.y + pl.size*0.5, pl.vx, 0)
             end
         else
             pl.dustT = 0
         end
     end
 
-    pl.x=math.max(pl.size, math.min(WORLD_W-pl.size, pl.x+pl.vx*dt))
-    pl.y=math.max(pl.size, math.min(WORLD_H-pl.size, pl.y+pl.vy*dt))
-    local tcx=math.max(0,math.min(WORLD_W-W,pl.x-W/2))
-    local tcy=math.max(0,math.min(WORLD_H-H,pl.y-H/2))
-    cam.x=cam.x+(tcx-cam.x)*math.min(1,dt*8)
-    cam.y=cam.y+(tcy-cam.y)*math.min(1,dt*8)
+    -- ── Gravity & ground collision ────────────────────────────────
+    -- Gravity is suppressed during horizontal-lunge skills so they
+    -- track in a straight line through the air (like a hover-dash).
+    -- Everything else — idle, walking, attack-freeze, parry — is still
+    -- subject to gravity, which is what gives jumps + falls weight.
+    local airborne = not (qsk.lunging or smashStomp.dashing or dsh.active)
+    if airborne then
+        pl.vy = pl.vy + SS.GRAVITY * dt
+        if pl.vy > SS.FALL_CAP then pl.vy = SS.FALL_CAP end
+    end
+
+    pl.x = math.max(pl.size, math.min(WORLD_W-pl.size, pl.x + pl.vx*dt))
+    pl.y = pl.y + pl.vy*dt
+    -- pl.y is body-center; feet sit pl.size below. Ground when feet ≥ GROUND_Y.
+    if pl.y + pl.size >= GROUND_Y then
+        if not pl.onGround and pl.vy > 320 then
+            Fx.runDust(pl.x-10, GROUND_Y - 2, -120, -40)
+            Fx.runDust(pl.x+10, GROUND_Y - 2,  120, -40)
+        end
+        pl.y = GROUND_Y - pl.size
+        pl.vy = 0
+        pl.onGround = true
+        pl.jumpsLeft = SS.MAX_JUMPS
+    else
+        pl.onGround = false
+    end
+    if pl.y < pl.size then
+        pl.y = pl.size
+        if pl.vy < 0 then pl.vy = 0 end
+    end
+
+    -- camera: smooth horizontal follow; vertical is mostly fixed (the
+    -- world is only one screen tall) but we still clamp so resizes
+    -- never expose the void.
+    local tcx = math.max(0, math.min(WORLD_W-W, pl.x - W/2))
+    local tcy = math.max(0, math.min(WORLD_H-H, 0))
+    cam.x = cam.x + (tcx-cam.x)*math.min(1, dt*8)
+    cam.y = cam.y + (tcy-cam.y)*math.min(1, dt*4)
 
     norm.cd=math.max(0,norm.cd-dt); qsk.cd=math.max(0,qsk.cd-dt)
     norm.window=math.max(0,norm.window-dt)
@@ -2032,15 +2159,17 @@ function Game.update(dt)
             for _,e in ipairs(enemies) do if not e.dead then alive=true; break end end
             if not alive and #enemies>0 then
                 game.cleared = true
-                addPortal(WORLD_W/2, 280, {area="dungeon",key="entry"}, "복귀", PAL_PORTAL_PURPLE)
+                addPortal(WORLD_W*0.92, GROUND_Y - 12, {area="dungeon",key="entry"},
+                          "복귀", PAL_PORTAL_PURPLE)
                 Fx.flash(0.5,1,0.5,0.30,0.4)
             end
         elseif game.roomKey == "boss" then
             if boss and boss.dead and boss.deathTimer<=2.5 then
                 game.cleared = true
-                addPortal(WORLD_W/2, 240, {area="dungeon",key="entry",floor=game.floor+1},
+                addPortal(WORLD_W*0.60, GROUND_Y - 12, {area="dungeon",key="entry",floor=game.floor+1},
                           (game.floor+1).."층으로", PAL_PORTAL_GOLD)
-                addPortal(WORLD_W/2, WORLD_H-220, {area="town",key="town"}, "마을 귀환", PAL_PORTAL_PURPLE)
+                addPortal(WORLD_W*0.40, GROUND_Y - 12, {area="town",key="town"},
+                          "마을 귀환", PAL_PORTAL_PURPLE)
             end
         end
     end
@@ -2117,12 +2246,19 @@ function Game.update(dt)
                 end
                 atk.timer = atk.timer - dt
                 if atk.timer <= 0 then
-                    atk.angle = toPl  -- re-aim at player
+                    -- side-scroll: lunges/melee commit to horizontal facing.
+                    -- Only ranged "shoot" keeps the real angle so projectiles
+                    -- can fire upward at a jumping player.
+                    if atk.kind == "shoot" then
+                        atk.angle = toPl
+                    else
+                        atk.angle = (pl.x > e.x) and 0 or math.pi
+                    end
                     if atk.kind == "lunge" then
                         atk.state = "lunge"; atk.timer = 0.32
                         local lspd = 520
                         e.vx = math.cos(atk.angle)*lspd
-                        e.vy = math.sin(atk.angle)*lspd
+                        e.vy = 0
                         Fx.streak(e.x, e.y, atk.angle, 30, 6, 1, 0.4, 0.4, 0.16)
                     elseif atk.kind == "shoot" then
                         for k = -1, 1 do
@@ -2173,7 +2309,9 @@ function Game.update(dt)
             end
 
             e.x = math.max(e.size, math.min(WORLD_W-e.size, e.x+e.vx*dt))
-            e.y = math.max(e.size, math.min(WORLD_H-e.size, e.y+e.vy*dt))
+            -- ground lock — enemies don't jump or fly in side-scroll
+            e.y  = GROUND_Y - e.size
+            e.vy = 0
         end
     end
 
@@ -2732,11 +2870,10 @@ local function drawStatsMenu()
     y = y + 22
     local slotKeys = {"Q","W","E","R"}
     for _, k in ipairs(slotKeys) do
-        local id = (k ~= "R") and loadout[k] or nil
+        local id = loadout[k]
         local label
         local color
-        if k == "R" then label, color = "(잠김 — 추후 해금)", {0.55, 0.55, 0.62, 0.85}
-        elseif id then
+        if id then
             label = SKILLS_BY_ID[id].label
             if id == "smash" then
                 local v = activeVariantId("smash")
@@ -2757,8 +2894,8 @@ local function drawSkillsMenu()
     local px, py, pw, ph = drawMenuFrame("스킬 등록")
     drawTabs(px, py, pw, "skills")
 
-    -- ── Slot row (Q / W / E + locked R) ──────────────────────────
-    local slots = {{key="Q"}, {key="W"}, {key="E"}, {key="R", locked=true}}
+    -- ── Slot row (Q / W / E / R) ─────────────────────────────────
+    local slots = {{key="Q"}, {key="W"}, {key="E"}, {key="R"}}
     local slotW, slotH, slotGap = 138, 96, 14
     local rowW = #slots*slotW + (#slots-1)*slotGap
     local rx = math.floor(px + (pw-rowW)/2)
@@ -2847,7 +2984,7 @@ local function drawSkillsMenu()
     ui.skillRects.list = {}
     -- helper: which slot (if any) currently holds this skill id
     local function slotOf(id)
-        for _, k in ipairs({"Q","W","E"}) do
+        for _, k in ipairs({"Q","W","E","R"}) do
             if loadout[k] == id then return k end
         end
         return nil
@@ -3173,7 +3310,7 @@ ui.click = function(mx, my, button)
             if mx >= r.x and mx <= r.x+r.w and my >= r.y and my <= r.y+r.h then
                 local target = ui.skillSlot
                 if not target then
-                    for _, k in ipairs({"Q","W","E"}) do
+                    for _, k in ipairs({"Q","W","E","R"}) do
                         if loadout[k] == nil then target = k; break end
                     end
                 end
@@ -3268,83 +3405,85 @@ function Game.draw()
     local vy1=cam.y-80; local vy2=cam.y+H+80
     Fx.setCullRect(vx1, vy1, vx2, vy2)
 
-    if terrain.kind == "dungeon" then
-        love.graphics.setColor(0.16,0.14,0.18)
-        love.graphics.rectangle("fill",0,0,WORLD_W,WORLD_H)
-    else
-        love.graphics.setColor(0.22,0.50,0.18)
-        love.graphics.rectangle("fill",0,0,WORLD_W,WORLD_H)
+    -- ── Sky (gradient, 4-band fake) ───────────────────────────────
+    do
+        local skyTop, skyBot
+        if terrain.kind == "dungeon" then
+            skyTop = {0.04, 0.03, 0.06}
+            skyBot = {0.10, 0.07, 0.13}
+        else
+            skyTop = {0.42, 0.62, 0.92}
+            skyBot = {0.78, 0.84, 0.95}
+        end
+        local skyH = GROUND_Y
+        local bands = 6
+        for i = 0, bands-1 do
+            local t = i/(bands-1)
+            local r = skyTop[1]*(1-t) + skyBot[1]*t
+            local g = skyTop[2]*(1-t) + skyBot[2]*t
+            local b = skyTop[3]*(1-t) + skyBot[3]*t
+            love.graphics.setColor(r, g, b)
+            love.graphics.rectangle("fill", 0, math.floor(i*skyH/bands),
+                                    WORLD_W, math.ceil(skyH/bands)+1)
+        end
     end
 
+    -- ── Far/back silhouettes (parallax-light: shift slightly with cam) ─
+    local par = cam.x * 0.45  -- background scrolls slower than world
     if terrain.kind == "town" then
-    for _,d in ipairs(terrain.dark) do
-        if d.x+d.rx>vx1 and d.x-d.rx<vx2 and d.y+d.ry>vy1 and d.y-d.ry<vy2 then
-            love.graphics.setColor(0.16,0.40,0.13,0.65)
-            love.graphics.ellipse("fill",d.x,d.y,d.rx,d.ry,14)
-        end
-    end
-    for _,h in ipairs(terrain.hills) do
-        if h.x+h.rx>vx1 and h.x-h.rx<vx2 and h.y+h.ry>vy1 and h.y-h.ry<vy2 then
-            love.graphics.setColor(0.11,0.28,0.08,0.55)
-            love.graphics.ellipse("fill",h.x+10,h.y+15,h.rx*1.05,h.ry*0.65,18)
-            love.graphics.setColor(0.20+h.t*0.14,0.44+h.t*0.20,0.14+h.t*0.08,0.92)
-            love.graphics.ellipse("fill",h.x,h.y,h.rx,h.ry,20)
-            love.graphics.setColor(0.38,0.70,0.28,0.38)
-            love.graphics.ellipse("fill",h.x-h.rx*0.08,h.y-h.ry*0.28,h.rx*0.46,h.ry*0.34,12)
-        end
-    end
-
-    local pFlat={}
-    for _,p in ipairs(terrain.path) do pFlat[#pFlat+1]=p[1]; pFlat[#pFlat+1]=p[2] end
-    if #pFlat>=4 then
-        love.graphics.setLineJoin("bevel")
-        love.graphics.setColor(0.38,0.28,0.14,0.96); love.graphics.setLineWidth(62); love.graphics.line(pFlat)
-        love.graphics.setColor(0.58,0.44,0.24,0.90); love.graphics.setLineWidth(44); love.graphics.line(pFlat)
-        love.graphics.setColor(0.70,0.56,0.34,0.52); love.graphics.setLineWidth(18); love.graphics.line(pFlat)
-        love.graphics.setLineWidth(1); love.graphics.setLineJoin("miter")
-    end
-    for _,p in ipairs(terrain.path) do
-        if p[1]>vx1 and p[1]<vx2 and p[2]>vy1 and p[2]<vy2 then
-            love.graphics.setColor(0.58,0.44,0.24,0.90)
-            love.graphics.circle("fill",p[1],p[2],22)
-        end
-    end
-    for _,t in ipairs(terrain.tufts) do
-        if t.x>vx1 and t.x<vx2 and t.y>vy1 and t.y<vy2 then
-            love.graphics.setColor(0.28,0.65,0.20,t.a)
-            love.graphics.ellipse("fill",t.x,t.y,t.s,t.s*0.35,5)
-            love.graphics.setColor(0.34,0.72,0.24,t.a*0.55)
-            love.graphics.ellipse("fill",t.x+t.s*0.42,t.y-t.s*0.18,t.s*0.52,t.s*0.28,5)
-        end
-    end
-    end -- end of town terrain block
-
-    if terrain.kind == "dungeon" then
-        for _,d in ipairs(terrain.dark) do
-            if d.x+d.rx>vx1 and d.x-d.rx<vx2 and d.y+d.ry>vy1 and d.y-d.ry<vy2 then
-                love.graphics.setColor(0.04,0.03,0.06,0.78)
-                love.graphics.ellipse("fill",d.x,d.y,d.rx,d.ry,14)
+        for _, h in ipairs(terrain.hills) do
+            local hx = h.x - par*0.4
+            if hx+h.rx>vx1-par and hx-h.rx<vx2-par then
+                love.graphics.setColor(0.18, 0.34, 0.18, 0.88)
+                love.graphics.ellipse("fill", hx, h.y, h.rx, h.ry, 18)
+                love.graphics.setColor(0.30, 0.54, 0.26, 0.55)
+                love.graphics.ellipse("fill", hx, h.y - h.ry*0.20, h.rx*0.78, h.ry*0.55, 14)
             end
         end
-        for _,c in ipairs(terrain.cobble) do
-            if c.x>vx1 and c.x<vx2 and c.y>vy1 and c.y<vy2 then
-                love.graphics.setColor(0.30,0.26,0.32,c.a)
-                love.graphics.rectangle("fill",math.floor(c.x),math.floor(c.y),c.s,c.s)
-                love.graphics.setColor(0.45,0.40,0.50,c.a*0.6)
-                love.graphics.rectangle("fill",math.floor(c.x),math.floor(c.y),c.s,math.max(1,math.floor(c.s/3)))
+    else  -- dungeon
+        for _, d in ipairs(terrain.dark) do
+            local dx = d.x - par*0.4
+            love.graphics.setColor(0.04, 0.03, 0.06, 0.85)
+            love.graphics.ellipse("fill", dx, d.y, d.rx, d.ry, 14)
+        end
+    end
+
+    -- ── Ground band (the walkable floor + a thicker band beneath) ─
+    if terrain.kind == "dungeon" then
+        love.graphics.setColor(0.18, 0.13, 0.18)
+        love.graphics.rectangle("fill", 0, GROUND_Y, WORLD_W, WORLD_H - GROUND_Y)
+        love.graphics.setColor(0.06, 0.05, 0.07)
+        love.graphics.rectangle("fill", 0, GROUND_Y, WORLD_W, 4)
+        for _, c in ipairs(terrain.cobble) do
+            if c.x>vx1 and c.x<vx2 then
+                love.graphics.setColor(0.32, 0.28, 0.34, c.a)
+                love.graphics.rectangle("fill", math.floor(c.x), math.floor(c.y), c.s, c.s)
+                love.graphics.setColor(0.50, 0.44, 0.55, c.a*0.55)
+                love.graphics.rectangle("fill", math.floor(c.x), math.floor(c.y), c.s,
+                                        math.max(1, math.floor(c.s/3)))
+            end
+        end
+    else
+        love.graphics.setColor(0.24, 0.50, 0.20)
+        love.graphics.rectangle("fill", 0, GROUND_Y, WORLD_W, WORLD_H - GROUND_Y)
+        love.graphics.setColor(0.32, 0.62, 0.26)
+        love.graphics.rectangle("fill", 0, GROUND_Y, WORLD_W, 6)
+        love.graphics.setColor(0.10, 0.28, 0.10)
+        love.graphics.rectangle("fill", 0, GROUND_Y+6, WORLD_W, 3)
+        for _, t in ipairs(terrain.tufts) do
+            if t.x>vx1 and t.x<vx2 then
+                love.graphics.setColor(0.28, 0.66, 0.22, t.a)
+                love.graphics.ellipse("fill", t.x, t.y, t.s, t.s*0.45, 5)
+                love.graphics.setColor(0.40, 0.78, 0.30, t.a*0.65)
+                love.graphics.ellipse("fill", t.x+t.s*0.4, t.y-t.s*0.18, t.s*0.55, t.s*0.30, 5)
             end
         end
     end
 
-    love.graphics.setColor(0.08,0.20,0.06,0.96)
-    if terrain.kind == "dungeon" then
-        love.graphics.setColor(0.02,0.02,0.04,0.98)
-    end
-    local bw=90
-    love.graphics.rectangle("fill",0,0,WORLD_W,bw)
-    love.graphics.rectangle("fill",0,WORLD_H-bw,WORLD_W,bw)
-    love.graphics.rectangle("fill",0,0,bw,WORLD_H)
-    love.graphics.rectangle("fill",WORLD_W-bw,0,bw,WORLD_H)
+    -- thin world boundary (left + right) so the level edges read clearly
+    love.graphics.setColor(0, 0, 0, 0.55)
+    love.graphics.rectangle("fill", -10, 0, 10, WORLD_H)
+    love.graphics.rectangle("fill", WORLD_W, 0, 10, WORLD_H)
 
     Fx.drawWorld()
 
@@ -3628,9 +3767,14 @@ function Game.draw()
     -- player (blink on invincibility) — pixel sprite
     local showPl=not pl.dead and (pl.invTimer<=0 or math.floor(pl.invTimer*10)%2==0)
     if showPl then
-        -- ground shadow
-        love.graphics.setColor(0,0,0,0.30)
-        love.graphics.ellipse("fill",pl.x,pl.y+pl.size-2,pl.size*0.85,pl.size*0.30,8)
+        -- ground shadow — pinned to GROUND_Y so it stays on the floor
+        -- while the player jumps. Shrinks slightly with airtime height.
+        local shadowFloorY = GROUND_Y - 2
+        local airHeight    = math.max(0, (GROUND_Y - pl.size) - pl.y)
+        local shrink       = math.max(0.40, 1 - airHeight/240)
+        love.graphics.setColor(0,0,0,0.30 * (0.5 + shrink*0.5))
+        love.graphics.ellipse("fill", pl.x, shadowFloorY,
+            pl.size*0.95*shrink, pl.size*0.32*shrink, 8)
         -- parry shield — bright white energy barrier in front of the player
         if parry.active then
             local now     = love.timer.getTime()
@@ -3690,14 +3834,27 @@ function Game.draw()
             love.graphics.pop()
         end
         local tint = qsk.lunging and {1.4,1.4,1.4} or nil
-        drawPx(pl.x, pl.y-2, SPR_PLAYER, PAL_PLAYER, 4, tint)
-        -- facing pip — small pixel block in cursor direction
-        local ff=pl.facing
-        love.graphics.setColor(1,1,1,0.95)
-        love.graphics.rectangle("fill",
-            math.floor(pl.x+math.cos(ff)*(pl.size+4))-2,
-            math.floor(pl.y+math.sin(ff)*(pl.size+4))-2,
-            4,4)
+        local idleImg = playerIdleSprite()
+        local feetY   = pl.y + pl.size  -- visual ground contact point
+        if idleImg then
+            local fi   = (math.floor(love.timer.getTime() * PL_IDLE_FPS)
+                          % PL_IDLE_FRAMES) + 1
+            local quad = _plIdleQuads[fi]
+            local s    = PL_IDLE_HEIGHT / _plIdleFH
+            local sx   = (math.cos(pl.facing) < 0) and -s or s
+            local r,g,b = 1,1,1
+            if tint then r,g,b = tint[1], tint[2], tint[3] end
+            love.graphics.setColor(r, g, b, 1)
+            -- origin is sprite-bottom-center so feetY anchors to ground
+            love.graphics.draw(idleImg, quad,
+                math.floor(pl.x), math.floor(feetY),
+                0, sx, s, _plIdleFW/2, _plIdleFH)
+            love.graphics.setColor(1,1,1,1)
+        else
+            -- fallback knight: 9 rows × scale 4 = 36 tall, half = 18
+            drawPx(pl.x, feetY - 18, SPR_PLAYER, PAL_PLAYER, 4, tint)
+        end
+        -- side-scroll: facing is communicated by the sprite flip, no pip.
     end
 
     -- 분신난무 ghost clones: rush-in animation interpolated from far spawn
@@ -3839,66 +3996,53 @@ function Game.draw()
         love.graphics.setLineWidth(1)
     end
 
-    -- ── Mini-map (top-right) ──────────────────────────────────────
+    -- ── Side-scroll mini-strip (top-right) ────────────────────────
+    -- A horizontal bar showing the player's position along the level.
+    -- Top-down minimap is removed — the world is now ~1D so a strip is
+    -- the right form factor.
     do
-        local mmW, mmH = 220, 132
+        local mmW, mmH = 260, 36
         local mmX, mmY = W - mmW - 16, 14
         love.graphics.setColor(0.05, 0.06, 0.12, 0.90)
-        love.graphics.rectangle("fill", mmX, mmY, mmW, mmH, 8, 8)
+        love.graphics.rectangle("fill", mmX, mmY, mmW, mmH, 6, 6)
         love.graphics.setColor(0.45, 0.62, 0.92, 0.80)
         love.graphics.setLineWidth(2)
-        love.graphics.rectangle("line", mmX, mmY, mmW, mmH, 8, 8)
+        love.graphics.rectangle("line", mmX, mmY, mmW, mmH, 6, 6)
         love.graphics.setLineWidth(1)
-        -- header strip (area / floor)
-        love.graphics.setColor(0.20, 0.30, 0.50, 0.65)
-        love.graphics.rectangle("fill", mmX, mmY, mmW, 18, 8, 8)
-        love.graphics.setFont(Font.new(12))
+        -- area / floor label
+        love.graphics.setFont(Font.new(11))
         love.graphics.setColor(1, 0.95, 0.85, 0.95)
-        local areaLine = (game.area == "town") and "마을" or ("지하 던전  "..game.floor.."층  -  "..(ROOM_NAMES[game.roomKey] or ""))
-        love.graphics.printf(areaLine, mmX, mmY+3, mmW, "center")
-        -- world projection (inside the panel, leaving room for the header)
-        local innerX, innerY = mmX+6, mmY+24
-        local innerW, innerH = mmW-12, mmH-30
-        local scale = math.min(innerW/WORLD_W, innerH/WORLD_H)
-        local ox = innerX + (innerW - WORLD_W*scale)/2
-        local oy = innerY + (innerH - WORLD_H*scale)/2
-        -- world background
-        love.graphics.setColor(0.08, 0.10, 0.16, 0.85)
-        love.graphics.rectangle("fill", ox, oy, WORLD_W*scale, WORLD_H*scale, 3, 3)
+        local areaLine = (game.area == "town")
+            and "마을"
+            or ("지하 던전  "..game.floor.."층  -  "..(ROOM_NAMES[game.roomKey] or ""))
+        love.graphics.printf(areaLine, mmX+4, mmY+2, mmW-8, "left")
+        -- bar showing horizontal traversal
+        local barX, barY = mmX+8, mmY+20
+        local barW, barH = mmW-16, 10
+        love.graphics.setColor(0.10, 0.13, 0.20, 0.95)
+        love.graphics.rectangle("fill", barX, barY, barW, barH, 3, 3)
+        local function ix(wx) return barX + (wx/WORLD_W)*barW end
         -- portals
         for _, p in ipairs(portals) do
-            love.graphics.setColor(0.55, 0.85, 1, 0.95)
-            love.graphics.circle("fill", ox + p.x*scale, oy + p.y*scale, 3)
-        end
-        -- npcs
-        for _, n in ipairs(npcs) do
-            love.graphics.setColor(1, 0.92, 0.40, 0.95)
-            love.graphics.circle("fill", ox + n.x*scale, oy + n.y*scale, 2.5)
+            love.graphics.setColor(p.palette.P[1], p.palette.P[2], p.palette.P[3], 0.95)
+            love.graphics.circle("fill", ix(p.x), barY+barH*0.5, 2.5)
         end
         -- enemies
         for _, e in ipairs(enemies) do
             if not e.dead then
                 love.graphics.setColor(1, 0.30, 0.30, 0.95)
-                love.graphics.circle("fill", ox + e.x*scale, oy + e.y*scale, 2.5)
+                love.graphics.circle("fill", ix(e.x), barY+barH*0.5, 2)
             end
         end
-        -- boss (larger, pulsing)
+        -- boss
         if boss and not boss.dead then
             local pulseB = 0.6 + 0.4*math.sin(love.timer.getTime()*5)
             love.graphics.setColor(1, 0.10, 0.40, 0.95)
-            love.graphics.circle("fill", ox + boss.x*scale, oy + boss.y*scale, 4 + pulseB*1.5)
+            love.graphics.circle("fill", ix(boss.x), barY+barH*0.5, 3.2 + pulseB)
         end
-        -- camera viewport rectangle
-        love.graphics.setColor(1, 1, 1, 0.30)
-        love.graphics.setLineWidth(1)
-        love.graphics.rectangle("line", ox + cam.x*scale, oy + cam.y*scale, W*scale, H*scale)
-        -- player (drawn last so it stays on top)
+        -- player marker
         love.graphics.setColor(0.55, 0.92, 1, 1)
-        love.graphics.circle("fill", ox + pl.x*scale, oy + pl.y*scale, 3.5)
-        love.graphics.setColor(1, 1, 1, 0.95)
-        love.graphics.setLineWidth(1.5)
-        love.graphics.circle("line", ox + pl.x*scale, oy + pl.y*scale, 4.5)
-        love.graphics.setLineWidth(1)
+        love.graphics.rectangle("fill", math.floor(ix(pl.x))-1, barY-2, 3, barH+4)
     end
 
     -- combo
@@ -3933,13 +4077,13 @@ function Game.draw()
             return {id=id, label=label, key=keyLabel, cd=cd, maxCd=maxCd, col=s.col}
         end
         local skills = {
-            {label="기본공격", key="LMB",  cd=norm.cd,  maxCd=norm.CD,  col={0.85,0.85,1.00}},
+            {label="기본공격", key="Ctrl", cd=norm.cd,  maxCd=norm.CD,  col={0.85,0.85,1.00}},
             slotEntry("Q", "Q"),
             slotEntry("W", "W"),
             slotEntry("E", "E"),
-            {label="잠김",     key="R",    cd=0,        maxCd=1,        col={0.32,0.32,0.42}, locked=true},
-            {label="패링",     key="C",    cd=parry.cd, maxCd=parry.CD, col={0.78,0.95,1.00}},
-            {label="대시",     key="Space",cd=dsh.cd,   maxCd=dsh.CD,   col={0.35,0.90,0.55}},
+            slotEntry("R", "R"),
+            {label="패링",     key="Shift", cd=parry.cd, maxCd=parry.CD, col={0.78,0.95,1.00}},
+            {label="점프",     key="Space", cd=0,        maxCd=1,        col={0.55,0.95,0.65}},
         }
         local iconW, iconH, gap = 76, 60, 8
         local totalW = #skills*(iconW+gap)-gap
@@ -4040,35 +4184,14 @@ function Game.draw()
     elseif ui.open == "scroll_skill"   then drawScrollSkillMenu()
     elseif ui.open == "scroll_variant" then drawScrollVariantMenu() end
 
-    -- crosshair (drawn last so it sits on top of everything; screen-space)
-    do
+    -- side-scroll: no aim crosshair. Only show the menu pointer arrow
+    -- when an overlay is open so the player can click skill slots / items.
+    if ui.open then
         local mx, my = Screen.mouse()
-        local arm  = 9   -- length of each arm
-        local gap  = 3   -- gap from center
-        local th   = 2   -- arm thickness
-        if ui.open then
-            -- when a menu is open, show a pointer arrow instead of the combat crosshair
-            love.graphics.setColor(0, 0, 0, 0.65)
-            love.graphics.polygon("fill", mx+1, my+1, mx+15, my+11, mx+9, my+11, mx+9, my+19, mx+5, my+19, mx+5, my+11, mx+1, my+11)
-            love.graphics.setColor(1, 1, 1, 0.95)
-            love.graphics.polygon("fill", mx, my, mx+14, my+10, mx+8, my+10, mx+8, my+18, mx+4, my+18, mx+4, my+10, mx, my+10)
-        else
-            -- shadow
-            love.graphics.setColor(0, 0, 0, 0.55)
-            love.graphics.rectangle("fill", mx-arm-gap+1, my-th/2+1, arm, th)
-            love.graphics.rectangle("fill", mx+gap+1,     my-th/2+1, arm, th)
-            love.graphics.rectangle("fill", mx-th/2+1,    my-arm-gap+1, th, arm)
-            love.graphics.rectangle("fill", mx-th/2+1,    my+gap+1,     th, arm)
-            -- white crosshair body
-            love.graphics.setColor(1, 1, 1, 0.92)
-            love.graphics.rectangle("fill", mx-arm-gap, my-th/2, arm, th)
-            love.graphics.rectangle("fill", mx+gap,     my-th/2, arm, th)
-            love.graphics.rectangle("fill", mx-th/2,    my-arm-gap, th, arm)
-            love.graphics.rectangle("fill", mx-th/2,    my+gap,     th, arm)
-            -- center dot (gold)
-            love.graphics.setColor(1, 0.85, 0.30, 1)
-            love.graphics.rectangle("fill", mx-1, my-1, 2, 2)
-        end
+        love.graphics.setColor(0, 0, 0, 0.65)
+        love.graphics.polygon("fill", mx+1, my+1, mx+15, my+11, mx+9, my+11, mx+9, my+19, mx+5, my+19, mx+5, my+11, mx+1, my+11)
+        love.graphics.setColor(1, 1, 1, 0.95)
+        love.graphics.polygon("fill", mx, my, mx+14, my+10, mx+8, my+10, mx+8, my+18, mx+4, my+18, mx+4, my+10, mx, my+10)
     end
 
     love.graphics.setColor(1,1,1)
@@ -4095,8 +4218,9 @@ function Game.keypressed(key)
                 ui.scroll = nil
             end
         elseif ui.open=="skills" then
-            if     key=="q" or key=="w" or key=="e" then ui.skillSlot = key:upper()
-            elseif key=="1" or key=="2" or key=="3" or key=="4" then
+            if     key=="q" or key=="w" or key=="e" or key=="r" then
+                ui.skillSlot = key:upper()
+            elseif key=="1" or key=="2" or key=="3" or key=="4" or key=="5" then
                 local s = SKILLS[tonumber(key)]
                 if s and ui.skillSlot then assignSkill(ui.skillSlot, s.id) end
             elseif key=="x" or key=="delete" then
@@ -4106,13 +4230,14 @@ function Game.keypressed(key)
         return  -- swallow gameplay keys while a menu is open
     end
 
-    if key=="escape" or key=="backspace" then Game.goto("menu")
-    elseif key=="q"     then doSkill("Q")
-    elseif key=="w"     then doSkill("W")
-    elseif key=="e"     then doSkill("E")
-    -- R is locked for now; pressing it is a no-op
-    elseif key=="c"     then doParry()
-    elseif key=="space" then doDash()
+    if     key=="escape" or key=="backspace" then Game.goto("menu")
+    elseif key=="up"     or key=="space"     then doJump()
+    elseif key=="lctrl"  or key=="rctrl"     then doNormal()
+    elseif key=="lshift" or key=="rshift"    then doParry()
+    elseif key=="q"                          then doSkill("Q")
+    elseif key=="w"                          then doSkill("W")
+    elseif key=="e"                          then doSkill("E")
+    elseif key=="r"                          then doSkill("R")
     end
 end
 
@@ -4121,7 +4246,7 @@ function Game.mousepressed(x,y,button)
         ui.click(x, y, button)
         return
     end
-    if button==1 then doNormal() end
+    -- side-scroll: mouse is for menus only — no LMB attack.
 end
 
 
