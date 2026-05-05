@@ -32,12 +32,18 @@ local cam = {x=0, y=0}
 -- terrain.props is town-only decorative dressing — lantern posts, a well,
 -- and stacked crates. Stored on terrain (already an upvalue) so Game.draw
 -- doesn't need an extra upvalue.
-local terrain = {kind="town", hills={}, path={}, tufts={}, dark={}, cobble={}, props={}}
+-- terrain.platforms are MapleStory-style jump-through floating slabs (boss room).
+-- Each entry: {x, y, w, broken=false, brokenT=0, warnT=0, regenT=0}.
+-- Player drops through gravity normally, but lands on top when feet were
+-- above the slab last frame. They also block falling meteors / overhead
+-- danger zones, giving the player movement options the flat floor lacked.
+local terrain = {kind="town", hills={}, path={}, tufts={}, dark={}, cobble={}, props={}, platforms={}}
 
 local function genTownTerrain()
     terrain.kind="town"
     terrain.hills={}; terrain.path={}; terrain.tufts={}; terrain.dark={}; terrain.cobble={}
     terrain.props={}
+    terrain.platforms = {}
     local nHills = math.max(4, math.floor(WORLD_W/280))
     local nTufts = math.max(40, math.floor(WORLD_W/14))
     for _ = 1, nHills do
@@ -81,6 +87,7 @@ end
 local function genDungeonTerrain()
     terrain.kind="dungeon"
     terrain.hills={}; terrain.path={}; terrain.tufts={}; terrain.dark={}; terrain.cobble={}
+    terrain.platforms = {}
     -- distant cave walls (dark silhouettes behind the gameplay plane)
     local nDark = math.max(4, math.floor(WORLD_W/300))
     for _ = 1, nDark do
@@ -539,6 +546,11 @@ local function spawnBoss()
         rowFlash    = 0,             -- white flash when a row breaks
         ultFired    = {false,false,false},  -- per-phase ultimate fired flag
         phaseFlash  = 0,             -- screen-flash on phase transitions
+        -- Phase 3 flying flag (set true on the phase 2→3 roar). When true,
+        -- boss eases toward (flyTargetX, flyTargetY) instead of being
+        -- ground-locked at the end of updateBoss.
+        flying      = false,
+        flyTargetX  = WORLD_W*0.75, flyTargetY = SS.GROUND_Y - 42,
     }
 end
 
@@ -672,6 +684,17 @@ local function hitBoss(angle, power)
                     boss.crossLaserT  = 0
                     boss.dashCount    = 0
                     boss.projs        = {}
+                    -- new patterns: nuke any in-flight transient state
+                    boss.meteors      = nil
+                    boss.shockwaves   = nil
+                    boss.mirrors      = nil
+                    boss.grabHand     = nil
+                    boss.safeZone     = nil
+                    boss.shatterPlat  = nil
+                    boss.barrageT     = 0
+                    -- flying mode: only phase 3 leaves the floor.
+                    -- A phase shift never persists flying from a previous phase.
+                    if boss.phase < 3 then boss.flying = false end
                     -- Phase transition heralded with a heavy flash + shake +
                     -- short hitstop so the player feels the wall snap.
                     Fx.flash(1, 0.20, 0.05, 0.85, 0.45)
@@ -1590,19 +1613,29 @@ local DMG = {
     enemyMelee   = 10,  -- goblin slap / lunge
     enemyArrow   = 12,  -- archer bow shot
     enemyProj    = 8,   -- generic mook orb
-    bossProj     = 14,  -- 어둠의 군주 orb
-    bossDash     = 22,
-    bossSlam     = 26,
-    bossPillar   = 20,
-    bossSpear    = 16,
-    bossLaser    = 28,
-    bossUlt      = 38,
+    -- boss damage softened across the board after playtesting felt unfair:
+    -- previous values made any single mistake delete ~25% HP in a row.
+    bossProj     = 10,
+    bossDash     = 16,
+    bossSlam     = 20,
+    bossPillar   = 16,
+    bossSpear    = 12,
+    bossLaser    = 22,
+    bossUlt      = 30,
+    -- new patterns
+    bossMeteor   = 22,
+    bossWave     = 18,
+    bossGrab     = 18,
+    bossStorm    = 24,
+    bossDive     = 26,
     spike        = 18,
 }
 
 local function fireBossProj(angle, speedMult, dmg, kind)
     speedMult = speedMult or 1
-    local speed=(280+boss.phase*60)*speedMult
+    -- speed scaling softened: previous (280 + phase*60) felt unreadable in
+    -- phase 3. New curve (220 + phase*45) keeps phase 1 jog-dodgeable.
+    local speed=(220+boss.phase*45)*speedMult
     boss.projs[#boss.projs+1]={
         x=boss.x,y=boss.y,
         vx=math.cos(angle)*speed,vy=math.sin(angle)*speed,
@@ -1617,16 +1650,53 @@ local function updateBoss(dt)
     if not boss then return end
     local b=boss
 
-    -- projectiles
+    -- Platform regen / shatter ticking. Lives in updateBoss because the
+    -- platforms are populated by the boss room and only meaningful here.
+    if terrain.platforms then
+        for _, plt in ipairs(terrain.platforms) do
+            if (plt.warnT or 0) > 0 then plt.warnT = plt.warnT - dt end
+            if plt.broken and (plt.brokenT or 0) > 0 then
+                plt.brokenT = plt.brokenT - dt
+                if plt.brokenT <= 0 then
+                    plt.broken = false
+                    plt.brokenT = 0
+                    Fx.flash(0.85, 0.95, 1.0, 0.18, 0.10)
+                    for k = 1, 8 do
+                        local ka = math.random()*math.pi*2
+                        Fx.particle(plt.x+plt.w*0.5, plt.y,
+                            math.cos(ka)*70, math.sin(ka)*70 - 30,
+                            0.30, 3, 0.85, 0.95, 1.0, 0.85)
+                    end
+                end
+            end
+        end
+    end
+
+    -- projectiles (with optional homing steering)
     for i=#b.projs,1,-1 do
         local p=b.projs[i]
+        if p.homing and not pl.dead then
+            -- gentle steering toward the player; capped turn rate so the orb
+            -- still has dodge windows, and a target speed it accelerates to.
+            local hdx = pl.x - p.x; local hdy = pl.y - p.y
+            local hd  = math.sqrt(hdx*hdx + hdy*hdy)
+            if hd > 1 then
+                local desVx = (hdx/hd) * (p.homeSpeed or 240)
+                local desVy = (hdy/hd) * (p.homeSpeed or 240)
+                local turn  = (p.homeTurn or 2.4) * dt
+                p.vx = p.vx + (desVx - p.vx) * math.min(1, turn)
+                p.vy = p.vy + (desVy - p.vy) * math.min(1, turn)
+            end
+        end
         p.x=p.x+p.vx*dt; p.y=p.y+p.vy*dt; p.life=p.life-dt
         p.trailT=p.trailT-dt
         if p.trailT<=0 then
             p.trailT=0.035
+            local pr,pg,pb = 0.85, 0.12, 0.15
+            if p.kind == "homing" then pr,pg,pb = 0.55, 0.20, 0.95 end
             for j=1,3 do
                 local ba=math.random()*math.pi*2
-                Fx.particle(p.x,p.y, math.cos(ba)*55, math.sin(ba)*55, 0.10,4,0.85,0.12,0.15,0.85)
+                Fx.particle(p.x,p.y, math.cos(ba)*55, math.sin(ba)*55, 0.10,4,pr,pg,pb,0.85)
             end
         end
         local oob=p.x<-100 or p.x>WORLD_W+100 or p.y<-100 or p.y>WORLD_H+100
@@ -1638,6 +1708,173 @@ local function updateBoss(dt)
                 damagePlayer(p.dmg or DMG.bossProj, math.atan2(pdy,pdx))
                 table.remove(b.projs,i)
             end
+        end
+    end
+
+    -- ── Shockwaves (ground-traveling crescents) ──────────────────
+    -- Spawned by the SHOCKWAVE pattern. Two crescents leave the boss to L/R
+    -- and travel along GROUND_Y. They damage on contact ONLY when the
+    -- player's feet are on the floor — jumping or being on a platform clears
+    -- you. Updated outside the state-machine so they keep running while the
+    -- boss moves on to its next pattern.
+    if b.shockwaves then
+        for i = #b.shockwaves, 1, -1 do
+            local sw = b.shockwaves[i]
+            sw.x = sw.x + sw.vx*dt
+            sw.life = sw.life - dt
+            if math.random() < dt*22 then
+                Fx.particle(sw.x, GROUND_Y - 4,
+                    sw.vx*0.4 + (math.random()-0.5)*60,
+                    -180 - math.random()*140,
+                    0.35, 4+math.random()*3, 0.95, 0.55, 0.30, 1.0)
+            end
+            if pl.invTimer<=0 and not pl.dead and not sw.hit then
+                local feetOnFloor = (pl.y + pl.size) >= GROUND_Y - 6
+                if feetOnFloor and math.abs(pl.x - sw.x) < 36 then
+                    damagePlayer(DMG.bossWave, (sw.vx>0) and 0 or math.pi)
+                    sw.hit = true
+                end
+            end
+            if sw.life <= 0 or sw.x < -120 or sw.x > WORLD_W+120 then
+                table.remove(b.shockwaves, i)
+            end
+        end
+        if #b.shockwaves == 0 then b.shockwaves = nil end
+    end
+
+    -- ── Meteors ──────────────────────────────────────────────────
+    -- Each meteor telegraphs its impact x as a red shadow on the floor,
+    -- then plunges from above. Hits the player in a small radius around
+    -- the impact point. Platforms above the impact x SHIELD the player
+    -- so the slabs are tactical cover, not just movement options.
+    if b.meteors then
+        local stillBusy = false
+        for _, m in ipairs(b.meteors) do
+            if m.telegraphT > 0 then
+                m.telegraphT = m.telegraphT - dt
+                if m.telegraphT <= 0 then
+                    m.falling = true
+                    m.fallY = -120
+                    m.fallSpeed = 980
+                end
+                stillBusy = true
+            elseif m.falling then
+                m.fallY = m.fallY + m.fallSpeed*dt
+                m.fallSpeed = m.fallSpeed + 1400*dt
+                stillBusy = true
+                if m.fallY >= GROUND_Y - 18 then
+                    m.falling = false
+                    m.impactT = 0.35
+                    Fx.shake(22, 0.30)
+                    Fx.flash(1, 0.55, 0.30, 0.32, 0.18)
+                    for k = 1, 18 do
+                        local ka = math.random()*math.pi
+                        local sp = 220 + math.random()*240
+                        Fx.particle(m.x, GROUND_Y - 8,
+                            math.cos(ka-math.pi)*sp, -math.sin(ka)*sp - 60,
+                            0.50, 5+math.random()*4, 0.95, 0.45, 0.20, 1.0)
+                    end
+                    if pl.invTimer<=0 and not pl.dead and not m.hit then
+                        -- platform shielding: any non-broken platform whose
+                        -- x range covers m.x AND sits above the player blocks.
+                        local sheltered = false
+                        if terrain.platforms then
+                            for _, plt in ipairs(terrain.platforms) do
+                                if (not plt.broken) and pl.x > plt.x-12 and pl.x < plt.x+plt.w+12
+                                   and plt.y < pl.y and math.abs(pl.x - m.x) < 90 then
+                                    sheltered = true; break
+                                end
+                            end
+                        end
+                        if not sheltered then
+                            local feetOnFloor = (pl.y + pl.size) >= GROUND_Y - 6
+                            if feetOnFloor and math.abs(pl.x - m.x) < 80 then
+                                damagePlayer(DMG.bossMeteor, math.atan2(pl.y - GROUND_Y, pl.x - m.x))
+                                m.hit = true
+                            end
+                        end
+                    end
+                end
+            elseif (m.impactT or 0) > 0 then
+                m.impactT = m.impactT - dt
+                stillBusy = true
+            end
+        end
+        if not stillBusy then b.meteors = nil end
+    end
+
+    -- ── Mirror clones ────────────────────────────────────────────
+    if b.mirrors then
+        local stillBusy = false
+        for _, mr in ipairs(b.mirrors) do
+            mr.life = mr.life - dt
+            if (not mr.fired) and mr.life < 1.4 then
+                mr.fired = true
+                local ang = math.atan2(pl.y - mr.y, pl.x - mr.x)
+                b.projs[#b.projs+1] = {
+                    x=mr.x, y=mr.y,
+                    vx=math.cos(ang)*340, vy=math.sin(ang)*340,
+                    size=10, life=2.6, trailT=0,
+                    dmg=DMG.bossProj, kind="shadow", angle=ang,
+                }
+            end
+            if mr.life > 0 then stillBusy = true end
+        end
+        if not stillBusy then b.mirrors = nil end
+    end
+
+    -- ── Grab arm (tracking ground reach) ─────────────────────────
+    if b.grabHand then
+        local g = b.grabHand
+        if g.telegraphT > 0 then
+            g.telegraphT = g.telegraphT - dt
+            -- the hand AIM-locks at the player's x at the moment of fire,
+            -- so kiting just before the lock is the counter.
+            if g.telegraphT > 0.20 then g.tx = pl.x end
+            if g.telegraphT <= 0 then
+                g.fired = true
+                g.reachT = 0.45
+                Fx.shake(14, 0.18)
+            end
+        elseif (g.reachT or 0) > 0 then
+            g.reachT = g.reachT - dt
+            if not g.hit and pl.invTimer<=0 and not pl.dead then
+                local feetOnFloor = (pl.y + pl.size) >= GROUND_Y - 6
+                local x1, x2 = math.min(b.x, g.tx), math.max(b.x, g.tx)
+                if feetOnFloor and pl.x > x1 - 30 and pl.x < x2 + 30 then
+                    damagePlayer(DMG.bossGrab, math.atan2(0, g.tx - pl.x))
+                    -- yank toward the boss
+                    pl.vx = (b.x - pl.x) * 4
+                    g.hit = true
+                end
+            end
+            if g.reachT <= 0 then b.grabHand = nil end
+        else
+            b.grabHand = nil
+        end
+    end
+
+    -- ── Safe-zone (storm everywhere except a small circle) ───────
+    if b.safeZone then
+        local sz = b.safeZone
+        if sz.telegraphT > 0 then
+            sz.telegraphT = sz.telegraphT - dt
+            if sz.telegraphT <= 0 and not sz.fired then
+                sz.fired = true
+                sz.aftermath = 0.35
+                Fx.flash(0.85, 0.30, 0.40, 0.32, 0.22)
+                Fx.shake(24, 0.32)
+                if pl.invTimer<=0 and not pl.dead then
+                    local ddx = pl.x - sz.x; local ddy = pl.y - sz.y
+                    if (ddx*ddx + ddy*ddy) > sz.r*sz.r then
+                        damagePlayer(DMG.bossStorm, math.atan2(ddy, ddx))
+                    end
+                end
+            end
+        elseif (sz.aftermath or 0) > 0 then
+            sz.aftermath = sz.aftermath - dt
+        else
+            b.safeZone = nil
         end
     end
 
@@ -1724,11 +1961,14 @@ local function updateBoss(dt)
                 -- across the floor; each rune erupts a vertical sword strike.
                 b.swordRain = {}
                 local ground = WORLD_W - 160
-                for i = 1, 12 do
-                    local px = 80 + (ground/12)*(i-0.5) + (math.random()-0.5)*30
+                for i = 1, 9 do
+                    -- 9 swords (down from 12) with longer staggered telegraphs.
+                    -- Each rune sits ~25% of arena apart, so a calm sidestep
+                    -- is enough to escape the next column.
+                    local px = 80 + (ground/9)*(i-0.5) + (math.random()-0.5)*30
                     b.swordRain[i] = {
                         x = px,
-                        telegraphT = 0.55 + (i-1)*0.06,  -- staggered raindrops
+                        telegraphT = 0.95 + (i-1)*0.10,
                         eruptT = 0, ERUPT_DUR = 0.30, hit = false,
                     }
                 end
@@ -1757,16 +1997,27 @@ local function updateBoss(dt)
         else
             local r = math.random()
             -- Per-phase pattern pools. Phase 1 keeps it physical; phase 2
-            -- mixes in magic; phase 3 pulls from the full set + faster.
+            -- mixes in magic; phase 3 is aerial-only since the boss flies.
             local pool
-            if     b.phase == 1 then pool = {"dash","slam","burst","pillarcast","spinShot"}
-            elseif b.phase == 2 then pool = {"dash","slam","burst","pillarcast","spinShot","shadowSpear","teleportStrike","crossLaser"}
-            else                     pool = {"slam","pillarcast","spinShot","shadowSpear","teleportStrike","crossLaser","doubleDash"}
+            if     b.phase == 1 then
+                pool = {"dash","slam","burst","pillarcast","spinShot",
+                        "meteor","shockwave","mirror","grab"}
+            elseif b.phase == 2 then
+                pool = {"dash","slam","burst","pillarcast","spinShot",
+                        "shadowSpear","teleportStrike","crossLaser",
+                        "meteor","shockwave","safezone","platformShatter",
+                        "swordWave","mirror","grab","homing"}
+            else
+                pool = {"meteor","spinShot","shadowSpear","crossLaser",
+                        "swordWave","homing","safezone","platformShatter",
+                        "diveBomb","aerialBarrage","mirror"}
             end
             -- range filter — long-range patterns are picked when far, short-range when near
             local pick = pool[math.random(#pool)]
-            if dist > 450 and r < 0.55 then pick = "approach" end
-            if dist <= 180 and r < 0.40 then pick = "retreat" end
+            if not b.flying then
+                if dist > 450 and r < 0.55 then pick = "approach" end
+                if dist <= 180 and r < 0.40 then pick = "retreat" end
+            end
 
             if pick == "approach" then
                 b.state = "approach"; b.timer = 1.0 + math.random()*0.5
@@ -1786,37 +2037,135 @@ local function updateBoss(dt)
                 b.dashCount = 3
                 b.dashAngle = toPlayer; b.timer = 0.4
             elseif pick == "pillarcast" then
-                local cnt = 5 + (math.random() < 0.5 and 1 or 0)
+                -- Pillars now spread evenly across the arena instead of
+                -- clustering on the player. Previous behavior trapped the
+                -- player in a forest of swords with no clean dodge lane.
+                local cnt = 4 + (math.random() < 0.5 and 1 or 0)
                 b.pillars = {}
+                local lo = 280
+                local hi = WORLD_W - 280
                 for i = 1, cnt do
-                    local off = (i - (cnt+1)*0.5) * 110 + (math.random()-0.5)*30
-                    local px = math.max(80, math.min(WORLD_W-80, pl.x + off))
+                    local px = lo + (i-0.5)*(hi-lo)/cnt + (math.random()-0.5)*40
                     b.pillars[i] = {
-                        x = px, telegraphT = 0.85, eruptT = 0,
-                        ERUPT_DUR = 0.40, hit = false,
+                        x = px, telegraphT = 1.10, eruptT = 0,
+                        ERUPT_DUR = 0.35, hit = false,
                     }
                 end
-                b.state = "pillarcast"; b.timer = 1.8
+                b.state = "pillarcast"; b.timer = 2.0
             elseif pick == "spinShot" then
                 -- Spin in place 0.6s then fire a 12-orb ring outward.
                 b.spinT = 0.65; b.state = "spinShot"; b.timer = 0.65
             elseif pick == "shadowSpear" then
-                -- 5 telegraphed spear lines that fire after a 0.8s warning.
+                -- 4 telegraphed spear lines that fire after a 1.1s warning.
                 b.spears = {}
-                local cnt = 5
+                local cnt = 4
                 for i = 1, cnt do
                     -- aim at player + spread fan, lines drawn from boss out
                     local ang = math.atan2(pl.y - b.y, pl.x - b.x)
-                              + (i - (cnt+1)*0.5) * 0.18
-                    b.spears[i] = {angle = ang, telegraphT = 0.80, fired = false}
+                              + (i - (cnt+1)*0.5) * 0.22
+                    b.spears[i] = {angle = ang, telegraphT = 1.10, fired = false}
                 end
-                b.state = "shadowSpear"; b.timer = 1.1
+                b.state = "shadowSpear"; b.timer = 1.5
             elseif pick == "teleportStrike" then
                 -- Boss vanishes, reappears beside player after a tell, slashes.
-                b.state = "telePre"; b.timer = 0.45
+                b.state = "telePre"; b.timer = 0.55
             elseif pick == "crossLaser" then
                 -- A horizontal + vertical laser beam from the boss after warmup.
-                b.state = "crossLaserPre"; b.timer = 0.85
+                b.state = "crossLaserPre"; b.timer = 1.20
+            elseif pick == "meteor" then
+                -- 5 meteors fall onto random arena x's; platforms shield.
+                b.meteors = {}
+                local cnt = 5
+                for i = 1, cnt do
+                    local mx = 220 + (i-0.5)*((WORLD_W-440)/cnt)
+                                   + (math.random()-0.5)*120
+                    b.meteors[i] = {
+                        x = mx, telegraphT = 1.20 + math.random()*0.25,
+                        falling = false, fallY = 0, fallSpeed = 0,
+                        impactT = 0, hit = false,
+                    }
+                end
+                b.state = "meteor"; b.timer = 4.5
+            elseif pick == "shockwave" then
+                b.state = "shockwavePre"; b.timer = 0.90
+            elseif pick == "safezone" then
+                -- Storm everywhere except a small safe circle. Player must
+                -- move to the indicated spot before the timer runs out.
+                local sx = math.max(220, math.min(WORLD_W-220,
+                              pl.x + (math.random()-0.5)*240))
+                local sy = pl.y
+                b.safeZone = {
+                    x = sx, y = sy, r = 95,
+                    telegraphT = 1.6, fired = false, aftermath = 0,
+                }
+                b.state = "safezone"; b.timer = 2.2
+            elseif pick == "platformShatter" then
+                -- Pick a random non-broken platform, telegraph red, then
+                -- shatter it for ~4s. If the player stands on it they fall.
+                local cands = {}
+                if terrain.platforms then
+                    for _, plt in ipairs(terrain.platforms) do
+                        if not plt.broken then cands[#cands+1] = plt end
+                    end
+                end
+                if #cands > 0 then
+                    local pick2 = cands[math.random(#cands)]
+                    pick2.warnT = 1.30
+                    b.shatterPlat = pick2
+                    b.state = "platformShatter"; b.timer = 1.40
+                else
+                    b.state = "idle"; b.timer = 0.4
+                end
+            elseif pick == "swordWave" then
+                -- Two horizontal sword waves at a low band + a high band.
+                -- Low one is jumped; high one is ducked/dropped under.
+                b.state = "swordWavePre"; b.timer = 1.00
+            elseif pick == "mirror" then
+                -- Two flickering boss-shaped clones flank the boss; each
+                -- fires a single shadow orb at the player. Pure visual
+                -- pressure pattern — no extra HP threat, just dodge work.
+                b.mirrors = {
+                    {x = math.max(120, b.x - 320), y = b.y, fired = false, life = 2.4},
+                    {x = math.min(WORLD_W-120, b.x + 320), y = b.y, fired = false, life = 2.4},
+                }
+                b.state = "idle"; b.timer = 0.6
+            elseif pick == "grab" then
+                -- Telegraph a long ground-grab toward the player's x. If
+                -- the player is on the floor when the hand fires, grabbed
+                -- + yanked toward boss. Jumping or platforming dodges.
+                b.grabHand = {
+                    x = b.x, y = b.y, tx = pl.x, ty = GROUND_Y - 30,
+                    telegraphT = 0.90, fired = false, hit = false,
+                    reachT = 0,
+                }
+                b.state = "idle"; b.timer = 1.6
+            elseif pick == "homing" then
+                -- 3 slow purple homing orbs that chase the player for ~5s.
+                for i = -1, 1 do
+                    b.projs[#b.projs+1] = {
+                        x = b.x, y = b.y - 40,
+                        vx = math.cos(toPlayer + i*0.5) * 140,
+                        vy = math.sin(toPlayer + i*0.5) * 140,
+                        size = 11, life = 5.5, trailT = 0,
+                        dmg = DMG.bossProj, kind = "homing",
+                        angle = toPlayer, homing = true,
+                        homeSpeed = 220 + b.phase*20, homeTurn = 1.8,
+                    }
+                end
+                Fx.flash(0.55, 0.20, 0.85, 0.20, 0.12)
+                b.state = "idle"; b.timer = 0.8
+            elseif pick == "diveBomb" then
+                -- PHASE 3: climb high, hover above player, dive bomb.
+                b.flyTargetX = pl.x
+                b.flyTargetY = 120
+                b.state = "diveBombClimb"; b.timer = 1.2
+            elseif pick == "aerialBarrage" then
+                -- PHASE 3: strafe high while raining orbs in a stream.
+                b.flyTargetX = math.max(280, math.min(WORLD_W-280,
+                                pl.x + (math.random()-0.5)*500))
+                b.flyTargetY = 200 + math.random()*60
+                b.barrageT   = 0.3
+                b.state = "aerialBarrage"; b.timer = 2.4
             else
                 b.state = "burst"; b.timer = 0.55
             end
@@ -1829,7 +2178,9 @@ local function updateBoss(dt)
         if dist<260 or b.timer<=0 then b.state="idle"; b.timer=0.25+math.random()*0.2 end
 
     elseif b.state=="windup" then
-        -- pre-attack tell: pull back from player + glow purple
+        -- pre-attack tell: pull back from player + glow purple. Longer
+        -- telegraph (was 0.50 → set on entry; we now READ off b.timer/0.7
+        -- for the danger-rect alpha so the windup reads slower).
         local pull = 320
         b.vx = b.vx*0.86 - math.cos(b.dashAngle)*pull*dt
         b.vy = 0
@@ -1838,7 +2189,7 @@ local function updateBoss(dt)
         if b.timer <= 0 then
             b.dashAngle = toPlayerH  -- horizontal commit
             if b.windupKind == "dash" then
-                b.state="dash"; b.timer=0.18
+                b.state="dash"; b.timer=0.20
             else
                 b.state="slam"; b.timer=0.65
             end
@@ -1856,7 +2207,7 @@ local function updateBoss(dt)
         if b.timer<=0 then b.state="idle"; b.timer=0.2 end
 
     elseif b.state=="dash" then
-        local dspd=1500+(b.phase-1)*350
+        local dspd=1200+(b.phase-1)*220
         b.vx=math.cos(b.dashAngle)*dspd; b.vy=0
         b.trailT=b.trailT-dt
         if b.trailT<=0 then b.trailT=0.012; Fx.afterimage(b.x,b.y,b.size,0.75,0.08,0.08) end
@@ -1898,16 +2249,17 @@ local function updateBoss(dt)
     elseif b.state=="burst" then
         b.vx=b.vx*0.80; b.vy=0
         if b.timer<=0 then
-            local count=7+(b.phase-1)*2
+            -- fewer projectiles + wider spread → easier to slip between.
+            local count=5+(b.phase-1)
             for i=0,count-1 do
-                fireBossProj(toPlayer+(i-(count-1)/2)*(math.pi*0.20),1)
+                fireBossProj(toPlayer+(i-(count-1)/2)*(math.pi*0.22),1)
             end
             Fx.wSlash2(b.x,b.y,toPlayer); Fx.shake(16,0.22)
             b.state="retreat"; b.timer=0.7+math.random()*0.4
         end
 
     elseif b.state=="slam" then
-        local sspd=1100+(b.phase-1)*200
+        local sspd=900+(b.phase-1)*150
         b.vx=math.cos(b.dashAngle)*sspd; b.vy=0
         b.trailT=b.trailT-dt
         if b.trailT<=0 then b.trailT=0.018; Fx.afterimage(b.x,b.y,b.size,0.75,0.08,0.08) end
@@ -1992,7 +2344,25 @@ local function updateBoss(dt)
             local a = math.random()*math.pi*2
             Fx.lightning(b.x, b.y, b.x+math.cos(a)*120, b.y+math.sin(a)*120, 0.20)
         end
-        if b.timer <= 0 then b.state="idle"; b.timer = 0.5 end
+        if b.timer <= 0 then
+            -- Phase 3 herald: lift off the ground. Pretty obvious tell that
+            -- the encounter has shifted into its desperation/aerial finale.
+            if b.phase == 3 and not b.flying then
+                b.flying      = true
+                b.flyTargetX  = b.x
+                b.flyTargetY  = 200
+                Fx.flash(0.85, 0.45, 1.0, 0.35, 0.25)
+                Fx.shake(34, 0.40)
+                for k = 1, 22 do
+                    local ka = math.random()*math.pi*2
+                    Fx.particle(b.x, b.y, math.cos(ka)*220, math.sin(ka)*220 - 60,
+                        0.45, 5+math.random()*3, 0.85, 0.45, 1.0, 1.0)
+                end
+                Fx.floatText(b.x-100, b.y-b.size-90,
+                    "▲ 비상 (飛上)", 0.85, 0.55, 1.0, 26)
+            end
+            b.state="idle"; b.timer = 0.5
+        end
 
     elseif b.state=="spinShot" then
         -- Spin in place, emit a tornado of red sparks, then fire a 12-orb
@@ -2148,24 +2518,24 @@ local function updateBoss(dt)
         end
 
     elseif b.state=="ultDarkRings" then
-        -- 4 expanding rings with ~one safe gap each. Ring projectiles fired
-        -- in waves; the gap rotates so the player has to keep moving.
+        -- 3 expanding rings with a wider safe gap each. Ring projectiles
+        -- fired in waves; the gap rotates so the player has to keep moving.
         b.vx = b.vx*0.6; b.vy = 0
         if b.darkRings then
             b.darkRings.fireT = (b.darkRings.fireT or 0) - dt
-            if b.darkRings.fireT <= 0 and b.darkRings.wave < 4 then
+            if b.darkRings.fireT <= 0 and b.darkRings.wave < 3 then
                 b.darkRings.wave = b.darkRings.wave + 1
-                b.darkRings.fireT = 0.85
-                local ringN = 16
+                b.darkRings.fireT = 1.00
+                local ringN = 14
                 for i = 0, ringN-1 do
                     local ang = (i/ringN)*math.pi*2 + b.darkRings.gap
-                    -- skip 2 adjacent slots to leave a gap
+                    -- skip a wider arc so the gap is reachable, not framepick
                     local diff = ((ang - b.darkRings.gap) % (math.pi*2))
-                    if diff > 0.55 then  -- 0.55rad ≈ 30° gap
-                        fireBossProj(ang, 0.85, DMG.bossProj, "shadow")
+                    if diff > 0.95 then
+                        fireBossProj(ang, 0.78, DMG.bossProj, "shadow")
                     end
                 end
-                b.darkRings.gap = b.darkRings.gap + math.pi*0.45  -- rotate gap
+                b.darkRings.gap = b.darkRings.gap + math.pi*0.55  -- rotate gap
                 Fx.flash(0.55, 0.20, 0.85, 0.22, 0.10)
                 Fx.shake(12, 0.12)
             end
@@ -2201,11 +2571,188 @@ local function updateBoss(dt)
                 b._pendingUltCross = true
             end
         end
+
+    -- ── New patterns ─────────────────────────────────────────────
+    elseif b.state == "meteor" then
+        -- Boss anchors with arms raised while meteor state machine ticks
+        -- the rocks (handled outside, on b.meteors). When all meteors are
+        -- done OR the timer expires, return to idle.
+        b.vx = b.vx * 0.85; b.vy = 0
+        if math.random() < dt*8 then
+            local ax = math.random()*math.pi*2
+            Fx.particle(b.x + math.cos(ax)*30, b.y + math.sin(ax)*30 - 20,
+                math.cos(ax)*60, -120 - math.random()*120,
+                0.40, 4, 0.95, 0.55, 0.30, 1.0)
+        end
+        if not b.meteors or b.timer <= 0 then
+            b.meteors = nil
+            b.state = "idle"; b.timer = 0.7
+        end
+
+    elseif b.state == "shockwavePre" then
+        -- Boss winds up an overhead slam. While timer > 0, hold + glow.
+        b.vx = b.vx * 0.7; b.vy = 0
+        if b.timer <= 0 then
+            -- spawn 2 outgoing crescents
+            b.shockwaves = {
+                {x = b.x, vx = -460, life = 3.0, hit = false},
+                {x = b.x, vx =  460, life = 3.0, hit = false},
+            }
+            Fx.shake(28, 0.32)
+            Fx.flash(1, 0.65, 0.30, 0.30, 0.18)
+            for i = 1, 16 do
+                local ka = math.random()*math.pi
+                Fx.particle(b.x, GROUND_Y - 4,
+                    math.cos(ka-math.pi)*220, -math.sin(ka)*200 - 60,
+                    0.45, 4+math.random()*3, 0.95, 0.55, 0.30, 1.0)
+            end
+            b.state = "idle"; b.timer = 0.7
+        end
+
+    elseif b.state == "safezone" then
+        -- Just hold while the safeZone state ticks externally.
+        b.vx = b.vx * 0.85; b.vy = 0
+        if not b.safeZone then
+            b.state = "idle"; b.timer = 0.7
+        end
+
+    elseif b.state == "platformShatter" then
+        -- Boss anchors and sparks the targeted slab. When the warning ends,
+        -- the slab "breaks" for 4s; standing-on-it players fall mid-pattern.
+        b.vx = b.vx * 0.8; b.vy = 0
+        if b.shatterPlat and (b.shatterPlat.warnT or 0) <= 0 then
+            b.shatterPlat.broken  = true
+            b.shatterPlat.brokenT = 4.0
+            -- knock the player off if they were standing on it
+            if pl._standingPlat == b.shatterPlat then
+                pl._standingPlat = nil
+                pl.onGround = false
+                pl.vy = 60
+            end
+            Fx.shake(22, 0.28)
+            for k = 1, 22 do
+                local ka = math.random()*math.pi*2
+                Fx.particle(b.shatterPlat.x + b.shatterPlat.w*0.5, b.shatterPlat.y,
+                    math.cos(ka)*200, math.sin(ka)*200,
+                    0.55, 5+math.random()*3, 0.40, 0.20, 0.45, 1.0)
+            end
+            b.shatterPlat = nil
+        end
+        if b.timer <= 0 then
+            b.shatterPlat = nil
+            b.state = "idle"; b.timer = 0.6
+        end
+
+    elseif b.state == "swordWavePre" then
+        -- Two horizontal sword waves at distinct y's. Low band lands at
+        -- ~GROUND_Y-32 (jumpable). High band sits at ~GROUND_Y-260 (drop
+        -- onto ground or stay on a low platform to dodge).
+        b.vx = b.vx * 0.6; b.vy = 0
+        if b.timer <= 0 then
+            local dirSign = (pl.x >= b.x) and 1 or -1
+            local lowY  = GROUND_Y - 32
+            local highY = GROUND_Y - 260
+            local ang = (dirSign > 0) and 0 or math.pi
+            for _, yy in ipairs({lowY, highY}) do
+                b.projs[#b.projs+1] = {
+                    x = b.x + dirSign*60, y = yy,
+                    vx = dirSign * 480, vy = 0,
+                    size = 22, life = 3.4, trailT = 0,
+                    dmg = DMG.bossWave, kind = "swordwave", angle = ang,
+                }
+            end
+            Fx.swordSwing(b.x, b.y); Fx.shake(14, 0.16)
+            b.state = "idle"; b.timer = 0.7
+        end
+
+    elseif b.state == "diveBombClimb" then
+        -- PHASE 3 ult-style approach: rise high, then hover over player.
+        if b.timer <= 0.25 then b.flyTargetX = pl.x end
+        if b.timer <= 0 then
+            b.diveX  = pl.x
+            b.diveVy = 0
+            b.state  = "diveBombPlunge"; b.timer = 1.4
+            Fx.flash(1, 0.65, 0.30, 0.30, 0.18)
+            Fx.shake(18, 0.20)
+        end
+
+    elseif b.state == "diveBombPlunge" then
+        -- accelerate downward toward GROUND_Y. Override flying ease.
+        b.diveVy = (b.diveVy or 0) + 2400 * dt
+        if b.diveVy > 1900 then b.diveVy = 1900 end
+        b.x = b.diveX or b.x
+        b.y = b.y + b.diveVy * dt
+        if b.y >= GROUND_Y - b.size then
+            b.y = GROUND_Y - b.size
+            -- impact: shockwave + flash
+            b.shockwaves = b.shockwaves or {}
+            b.shockwaves[#b.shockwaves+1] = {x = b.x, vx = -520, life = 2.6, hit = false}
+            b.shockwaves[#b.shockwaves+1] = {x = b.x, vx =  520, life = 2.6, hit = false}
+            if pl.invTimer<=0 and not pl.dead then
+                local feetOnFloor = (pl.y + pl.size) >= GROUND_Y - 6
+                if feetOnFloor and math.abs(pl.x - b.x) < 110 then
+                    damagePlayer(DMG.bossDive, math.atan2(0, pl.x - b.x))
+                end
+            end
+            Fx.shake(40, 0.45)
+            Fx.flash(1, 0.55, 0.30, 0.45, 0.30)
+            for k = 1, 26 do
+                local ka = math.random()*math.pi
+                Fx.particle(b.x, GROUND_Y - 4,
+                    math.cos(ka-math.pi)*240+(math.random()-0.5)*120,
+                    -math.sin(ka)*260 - 80,
+                    0.55, 5+math.random()*4, 0.95, 0.55, 0.30, 1.0)
+            end
+            b.diveVy = 0
+            b.state = "diveBombRecover"; b.timer = 0.9
+        end
+
+    elseif b.state == "diveBombRecover" then
+        -- briefly grounded after the dive, then climb back into the air.
+        b.vx = b.vx * 0.85
+        if b.timer <= 0 then
+            b.flyTargetY = 200
+            b.state = "idle"; b.timer = 0.6
+        end
+
+    elseif b.state == "aerialBarrage" then
+        -- Hover and strafe while shooting orbs at the player every barrageT.
+        b.barrageT = (b.barrageT or 0.3) - dt
+        if b.barrageT <= 0 then
+            b.barrageT = 0.30
+            local ang = math.atan2(pl.y - b.y, pl.x - b.x)
+            fireBossProj(ang + (math.random()-0.5)*0.10, 0.95, DMG.bossProj, "shadow")
+        end
+        if b.timer <= 0 then
+            b.state = "idle"; b.timer = 0.7
+        end
     end
 
-    b.x=math.max(b.size+90, math.min(WORLD_W-b.size-90, b.x+b.vx*dt))
-    b.y=GROUND_Y - b.size  -- ground lock
-    b.vy=0
+    -- ── Ground / fly anchor ──────────────────────────────────────
+    -- Phase 1+2 boss is locked to the floor like before. Phase 3 (b.flying)
+    -- eases toward (b.flyTargetX, b.flyTargetY) so it can drift over the
+    -- arena. The diveBomb plunge state owns its own y so we skip the ease
+    -- while it's running.
+    if b.state == "diveBombPlunge" then
+        b.x = math.max(b.size+90, math.min(WORLD_W-b.size-90, b.x))
+        b.vx = 0
+    elseif b.flying then
+        local tx = b.flyTargetX or b.x
+        local ty = b.flyTargetY or 200
+        local k = math.min(1, dt*3.4)
+        b.vx = b.vx + ((tx - b.x)*3.0 - b.vx) * k
+        b.vy = b.vy + ((ty - b.y)*3.0 - b.vy) * k
+        b.vx = math.max(-560, math.min(560, b.vx))
+        b.vy = math.max(-560, math.min(560, b.vy))
+        b.x = b.x + b.vx*dt
+        b.y = b.y + b.vy*dt
+        b.x = math.max(b.size+90, math.min(WORLD_W-b.size-90, b.x))
+        b.y = math.max(80, math.min(GROUND_Y-b.size-30, b.y))
+    else
+        b.x=math.max(b.size+90, math.min(WORLD_W-b.size-90, b.x+b.vx*dt))
+        b.y=GROUND_Y - b.size
+        b.vy=0
+    end
 end
 
 -- ── Enemy projectiles (simple red orbs) ─────────────────────────
@@ -2461,6 +3008,23 @@ loadRoom = function(area, key, floor)
         boss.rowsPerPhase = {10 + fl, 12 + math.floor(fl*1.5), 8 + math.floor(fl*0.5)}
         boss.rowsInitial  = boss.rowsPerPhase[1]
         boss.rowsLeft     = boss.rowsInitial
+        -- MapleStory-style platforms: 6 jump-through slabs at varied heights
+        -- across the arena. Layout is symmetric around the center so neither
+        -- side gives an advantage. Heights cluster around 180 / 320 / 440 px
+        -- above the floor so the player has 2nd-jump targets at every band.
+        terrain.platforms = {}
+        local cx = WORLD_W*0.5
+        local function addPlat(x, y, w)
+            terrain.platforms[#terrain.platforms+1] = {
+                x=x, y=y, w=w, broken=false, brokenT=0, warnT=0,
+            }
+        end
+        addPlat(cx-720, GROUND_Y-180, 220)   -- low-left
+        addPlat(cx+500, GROUND_Y-180, 220)   -- low-right
+        addPlat(cx-200, GROUND_Y-300, 400)   -- mid-center (wide)
+        addPlat(cx-820, GROUND_Y-380, 200)   -- high-left
+        addPlat(cx+620, GROUND_Y-380, 200)   -- high-right
+        addPlat(cx-90,  GROUND_Y-470, 180)   -- top-center (perch)
     end
 end
 
@@ -2489,6 +3053,38 @@ end
 function Game.leave()
     Fx.reset()
     love.mouse.setVisible(true)
+end
+
+-- Jump-through platform collision. Lives on `game` so Game.update can call
+-- it without referencing `terrain` / `Fx` / `SS` directly — Game.update is
+-- already at Lua's 60-upvalue cap, and routing through a `game` method
+-- keeps those names as upvalues of THIS function instead. Returns true if
+-- the player landed on a platform this tick.
+game.platformCollide = function(prevFootY, dt)
+    if (pl._dropThru or 0) > 0 then
+        pl._dropThru = pl._dropThru - dt
+    end
+    if pl.vy < 0 or not terrain.platforms or (pl._dropThru or 0) > 0 then
+        return false
+    end
+    local foot = pl.y + pl.size
+    for _, plt in ipairs(terrain.platforms) do
+        if (not plt.broken) and pl.x > plt.x - 8 and pl.x < plt.x + plt.w + 8 then
+            if prevFootY <= plt.y + 1 and foot >= plt.y then
+                if not pl.onGround and pl.vy > 320 then
+                    Fx.runDust(pl.x-10, plt.y - 2, -120, -40)
+                    Fx.runDust(pl.x+10, plt.y - 2,  120, -40)
+                end
+                pl.y           = plt.y - pl.size
+                pl.vy          = 0
+                pl.onGround    = true
+                pl.jumpsLeft   = SS.MAX_JUMPS
+                pl._standingPlat = plt
+                return true
+            end
+        end
+    end
+    return false
 end
 
 function Game.update(dt)
@@ -2776,10 +3372,15 @@ function Game.update(dt)
         if pl.vy > SS.FALL_CAP then pl.vy = SS.FALL_CAP end
     end
 
+    local prevFootY = pl._prevFootY or (pl.y + pl.size)
     pl.x = math.max(pl.size, math.min(WORLD_W-pl.size, pl.x + pl.vx*dt))
     pl.y = pl.y + pl.vy*dt
     -- pl.y is body-center; feet sit pl.size below. Ground when feet ≥ GROUND_Y.
-    if pl.y + pl.size >= GROUND_Y then
+    -- Platform collision is delegated to game.platformCollide so the local
+    -- `terrain` table doesn't need to be an upvalue of Game.update — it's
+    -- already at Lua's 60-upvalue cap.
+    local landedOnPlat = game.platformCollide(prevFootY, dt)
+    if not landedOnPlat and pl.y + pl.size >= GROUND_Y then
         if not pl.onGround and pl.vy > 320 then
             Fx.runDust(pl.x-10, GROUND_Y - 2, -120, -40)
             Fx.runDust(pl.x+10, GROUND_Y - 2,  120, -40)
@@ -2788,9 +3389,12 @@ function Game.update(dt)
         pl.vy = 0
         pl.onGround = true
         pl.jumpsLeft = SS.MAX_JUMPS
-    else
+        pl._standingPlat = nil
+    elseif not landedOnPlat then
         pl.onGround = false
+        pl._standingPlat = nil
     end
+    pl._prevFootY = pl.y + pl.size
     if pl.y < pl.size then
         pl.y = pl.size
         if pl.vy < 0 then pl.vy = 0 end
@@ -4372,6 +4976,55 @@ function Game.draw()
                                         math.max(1, math.floor(c.s/3)))
             end
         end
+        -- Jump-through stone platforms (boss room). Each slab is a 14px tall
+        -- chunk of dark masonry. Broken slabs render as scattered debris that
+        -- dust-fades while the platform regenerates.
+        if terrain.platforms then
+            local now = love.timer.getTime()
+            for _, plt in ipairs(terrain.platforms) do
+                if plt.x+plt.w > vx1 and plt.x < vx2 then
+                    if not plt.broken then
+                        -- slab shadow on the floor for depth read
+                        love.graphics.setColor(0, 0, 0, 0.30)
+                        love.graphics.ellipse("fill", plt.x+plt.w*0.5,
+                            math.min(GROUND_Y-2, plt.y+38), plt.w*0.45, 5, 12)
+                        -- slab body
+                        love.graphics.setColor(0.22, 0.18, 0.24, 1)
+                        love.graphics.rectangle("fill", plt.x, plt.y, plt.w, 14)
+                        love.graphics.setColor(0.38, 0.32, 0.42, 1)
+                        love.graphics.rectangle("fill", plt.x, plt.y, plt.w, 4)
+                        love.graphics.setColor(0.10, 0.07, 0.12, 1)
+                        love.graphics.rectangle("fill", plt.x, plt.y+11, plt.w, 3)
+                        -- lichen flecks for texture (deterministic from x)
+                        love.graphics.setColor(0.45, 0.55, 0.30, 0.40)
+                        local sx = math.floor(plt.x*0.5)%8
+                        for ix = sx, plt.w-2, 18 do
+                            love.graphics.rectangle("fill", plt.x+ix, plt.y+1, 2, 2)
+                        end
+                        -- shatter telegraph: pulsing red overlay
+                        if (plt.warnT or 0) > 0 then
+                            local p = 0.55 + 0.45*math.sin(now*22)
+                            love.graphics.setColor(1.0, 0.30, 0.30, 0.30 + p*0.40)
+                            love.graphics.rectangle("fill", plt.x-2, plt.y-3, plt.w+4, 18)
+                            love.graphics.setColor(1.0, 0.55, 0.55, 0.55+p*0.30)
+                            love.graphics.setLineWidth(2)
+                            love.graphics.rectangle("line", plt.x-2, plt.y-3, plt.w+4, 18)
+                            love.graphics.setLineWidth(1)
+                        end
+                    else
+                        -- broken: scattered debris near where the slab was
+                        local frac = math.max(0, math.min(1, (plt.brokenT or 0)/4.0))
+                        love.graphics.setColor(0.30, 0.25, 0.30, 0.45*frac)
+                        for ix = 0, plt.w, 24 do
+                            local jy = math.sin(plt.x*0.13 + ix*0.27)*4
+                            love.graphics.rectangle("fill",
+                                plt.x+ix + (now*30+ix)%6 - 3,
+                                plt.y + 16 + jy*(1-frac)*4, 4, 3)
+                        end
+                    end
+                end
+            end
+        end
     else
         love.graphics.setColor(0.24, 0.50, 0.20)
         love.graphics.rectangle("fill", 0, GROUND_Y, WORLD_W, WORLD_H - GROUND_Y)
@@ -4866,6 +5519,33 @@ function Game.draw()
                 love.graphics.circle("fill", p.x, p.y, p.size)
                 love.graphics.setColor(0.85, 0.45, 1.00, 0.85)
                 love.graphics.circle("fill", p.x, p.y, p.size*0.4)
+            elseif kind == "homing" then
+                -- pulsing purple eye-orb with a tail wisp behind it
+                local pT = 0.55 + 0.45*math.sin(love.timer.getTime()*8 + p.x*0.01)
+                love.graphics.setColor(0.45, 0.15, 0.85, 0.30 + pT*0.20)
+                love.graphics.circle("fill", p.x, p.y, p.size+12)
+                love.graphics.setColor(0.28, 0.08, 0.45, 1)
+                love.graphics.circle("fill", p.x, p.y, p.size)
+                love.graphics.setColor(1, 1, 1, 0.85)
+                love.graphics.circle("fill", p.x, p.y, p.size*0.40)
+                love.graphics.setColor(0.85, 0.55, 1.0, 0.95)
+                love.graphics.circle("fill", p.x, p.y, p.size*0.18)
+            elseif kind == "swordwave" then
+                -- horizontal sword-wind crescent. Long red-orange streak
+                -- with a bright white core, oriented along its travel.
+                local dirSign = (p.vx >= 0) and 1 or -1
+                love.graphics.push()
+                love.graphics.translate(p.x, p.y)
+                love.graphics.scale(dirSign, 1)
+                love.graphics.setColor(1.0, 0.45, 0.30, 0.40)
+                love.graphics.polygon("fill", -36,-22, 22,-6, 22,6, -36,22)
+                love.graphics.setColor(1.0, 0.78, 0.42, 0.90)
+                love.graphics.polygon("fill", -28,-14, 18,-4, 18,4, -28,14)
+                love.graphics.setColor(1, 1, 1, 1)
+                love.graphics.polygon("fill", -22,-5, 16,-2, 16,2, -22,5)
+                love.graphics.setColor(1, 0.95, 0.75, 0.55)
+                love.graphics.rectangle("fill", -50, -2, 26, 4)
+                love.graphics.pop()
             else  -- orb (default red)
                 love.graphics.setColor(0.60,0.05,0.08,0.40); love.graphics.circle("fill",p.x,p.y,p.size+9)
                 love.graphics.setColor(0.88,0.12,0.15);      love.graphics.circle("fill",p.x,p.y,p.size)
@@ -4887,19 +5567,12 @@ function Game.draw()
                 local horiz = (pl.x >= boss.x) and 0 or math.pi
                 if boss.windupKind == "dash" then
                     -- Dash telegraph reaches the actual sweep distance.
-                    -- speed = 1500 + 350*(phase-1); duration = 0.18s.
-                    -- A rect drawn from (boss.x, boss.y) extends in `horiz`
-                    -- by `length` — multiplied by 2 because Fx.drawDangerRect
-                    -- treats `length` as a half-length (centered on origin).
-                    local dspd  = 1500 + (boss.phase - 1) * 350
-                    local reach = dspd * 0.18 * 1.05  -- +5% slop for collision width
+                    -- speed = 1200 + 220*(phase-1); duration = 0.20s.
+                    local dspd  = 1200 + (boss.phase - 1) * 220
+                    local reach = dspd * 0.20 * 1.05
                     Fx.drawDangerRect(boss.x, boss.y, horiz, reach, 48, prog)
                 else  -- slam
-                    -- Slam contact range is dist<240, with slam speed ~1100+ for
-                    -- 0.65s — sweep reaches further than the contact range.
-                    -- We show the full sweep so the player sees where the
-                    -- slam will pass through, matching the actual hit zone.
-                    local sspd  = 1100 + (boss.phase - 1) * 200
+                    local sspd  = 900 + (boss.phase - 1) * 150
                     local reach = math.min(sspd * 0.65, 520)
                     Fx.drawDangerRect(boss.x, boss.y, horiz, reach, 64, prog)
                 end
@@ -5079,23 +5752,303 @@ function Game.draw()
                 love.graphics.printf("ULT — 종언의 일격", math.floor(boss.x)-149, math.floor(boss.y - boss.size - 60)+1, 300, "center")
                 love.graphics.setColor(1, 0.85, 0.30, 1)
                 love.graphics.printf("ULT — 종언의 일격", math.floor(boss.x)-150, math.floor(boss.y - boss.size - 60), 300, "center")
+            -- ── New patterns ─────────────────────────────────────
+            elseif boss.state == "meteor" then
+                love.graphics.setFont(Font.new(18))
+                love.graphics.setColor(0, 0, 0, 0.65)
+                love.graphics.printf("METEOR", math.floor(boss.x)-99, math.floor(boss.y - boss.size - 60)+1, 200, "center")
+                love.graphics.setColor(1, 0.55, 0.45, 0.95)
+                love.graphics.printf("METEOR", math.floor(boss.x)-100, math.floor(boss.y - boss.size - 60), 200, "center")
+            elseif boss.state == "shockwavePre" then
+                local prog = math.max(0, math.min(1, 1 - boss.timer/0.90))
+                love.graphics.setFont(Font.new(18))
+                love.graphics.setColor(0, 0, 0, 0.65)
+                love.graphics.printf("SHOCKWAVE", math.floor(boss.x)-99, math.floor(boss.y - boss.size - 60)+1, 200, "center")
+                love.graphics.setColor(1, 0.55, 0.45, 0.95)
+                love.graphics.printf("SHOCKWAVE", math.floor(boss.x)-100, math.floor(boss.y - boss.size - 60), 200, "center")
+                -- ground danger band underneath the boss → spreads outward
+                love.graphics.setColor(1, 0.40, 0.30, 0.18 + prog*0.40)
+                love.graphics.rectangle("fill", 0, GROUND_Y-12, WORLD_W, 16)
+            elseif boss.state == "safezone" then
+                love.graphics.setFont(Font.new(18))
+                love.graphics.setColor(0, 0, 0, 0.65)
+                love.graphics.printf("SAFE ZONE", math.floor(boss.x)-99, math.floor(boss.y - boss.size - 60)+1, 200, "center")
+                love.graphics.setColor(0.85, 1.0, 0.55, 0.95)
+                love.graphics.printf("SAFE ZONE", math.floor(boss.x)-100, math.floor(boss.y - boss.size - 60), 200, "center")
+            elseif boss.state == "platformShatter" then
+                love.graphics.setFont(Font.new(18))
+                love.graphics.setColor(0, 0, 0, 0.65)
+                love.graphics.printf("PLATFORM SHATTER", math.floor(boss.x)-149, math.floor(boss.y - boss.size - 60)+1, 300, "center")
+                love.graphics.setColor(1, 0.45, 0.55, 0.95)
+                love.graphics.printf("PLATFORM SHATTER", math.floor(boss.x)-150, math.floor(boss.y - boss.size - 60), 300, "center")
+                if boss.shatterPlat then
+                    local plt = boss.shatterPlat
+                    -- bolt of energy from boss to platform centre
+                    local cx = plt.x + plt.w*0.5
+                    Fx.lightning(boss.x, boss.y, cx, plt.y+6, 0.06)
+                end
+            elseif boss.state == "swordWavePre" then
+                local prog = math.max(0, math.min(1, 1 - boss.timer/1.00))
+                local dirSign = (pl.x >= boss.x) and 1 or -1
+                love.graphics.setFont(Font.new(18))
+                love.graphics.setColor(0, 0, 0, 0.65)
+                love.graphics.printf("SWORD-WIND", math.floor(boss.x)-99, math.floor(boss.y - boss.size - 60)+1, 200, "center")
+                love.graphics.setColor(1, 0.78, 0.40, 0.95)
+                love.graphics.printf("SWORD-WIND", math.floor(boss.x)-100, math.floor(boss.y - boss.size - 60), 200, "center")
+                -- two telegraph bands: low (jumpable) + high
+                love.graphics.setColor(1, 0.55, 0.30, 0.20 + prog*0.40)
+                local span = 1100
+                local x1 = boss.x + (dirSign>0 and 0 or -span)
+                love.graphics.rectangle("fill", x1, GROUND_Y-44, span, 22)
+                love.graphics.rectangle("fill", x1, GROUND_Y-272, span, 22)
+            elseif boss.state == "diveBombClimb" then
+                love.graphics.setFont(Font.new(20))
+                love.graphics.setColor(0, 0, 0, 0.65)
+                love.graphics.printf("DIVE BOMB", math.floor(boss.x)-99, math.floor(boss.y - boss.size - 60)+1, 200, "center")
+                love.graphics.setColor(1, 0.55, 0.45, 1)
+                love.graphics.printf("DIVE BOMB", math.floor(boss.x)-100, math.floor(boss.y - boss.size - 60), 200, "center")
+            elseif boss.state == "diveBombPlunge" then
+                -- vertical danger column from boss → ground
+                love.graphics.setColor(1, 0.30, 0.30, 0.45)
+                love.graphics.rectangle("fill", boss.x-30, boss.y, 60, GROUND_Y - boss.y)
+                love.graphics.setColor(1, 0.85, 0.55, 0.85)
+                love.graphics.rectangle("fill", boss.x-6,  boss.y, 12, GROUND_Y - boss.y)
+            elseif boss.state == "aerialBarrage" then
+                love.graphics.setFont(Font.new(18))
+                love.graphics.setColor(0, 0, 0, 0.65)
+                love.graphics.printf("BARRAGE", math.floor(boss.x)-99, math.floor(boss.y - boss.size - 60)+1, 200, "center")
+                love.graphics.setColor(0.85, 0.55, 1.0, 0.95)
+                love.graphics.printf("BARRAGE", math.floor(boss.x)-100, math.floor(boss.y - boss.size - 60), 200, "center")
             end
 
-            -- aura
-            love.graphics.setColor(p2 and 0.9 or 0.8, 0.04, p2 and 0.38 or 0.08, 0.22+pulse*0.14)
+            -- ── Active-pattern world overlays (run regardless of state)
+            -- These pieces of state out-live the source pattern's state
+            -- (e.g. shockwaves keep traveling after the boss has moved on),
+            -- so they paint outside the elseif chain.
+            if boss.meteors then
+                for _, m in ipairs(boss.meteors) do
+                    if m.telegraphT and m.telegraphT > 0 then
+                        local prog = math.max(0, math.min(1, 1 - m.telegraphT/1.4))
+                        love.graphics.setColor(0.95, 0.20, 0.30, 0.20 + prog*0.55)
+                        love.graphics.ellipse("fill", m.x, GROUND_Y, 60+prog*30, 12, 14)
+                        love.graphics.setColor(1, 0.55, 0.55, 0.55+prog*0.30)
+                        love.graphics.setLineWidth(2)
+                        love.graphics.ellipse("line", m.x, GROUND_Y, 60+prog*30, 12, 14)
+                        love.graphics.setLineWidth(1)
+                    elseif m.falling then
+                        local mx, my = m.x, m.fallY
+                        love.graphics.setColor(0.55, 0.10, 0.05, 0.45)
+                        love.graphics.circle("fill", mx, my, 22)
+                        love.graphics.setColor(0.85, 0.30, 0.18, 1)
+                        love.graphics.circle("fill", mx, my, 16)
+                        love.graphics.setColor(1, 0.65, 0.30, 1)
+                        love.graphics.circle("fill", mx-3, my-3, 7)
+                        -- trailing flame streak
+                        love.graphics.setColor(1, 0.45, 0.20, 0.55)
+                        love.graphics.polygon("fill", mx-12, my-30, mx+12, my-30, mx, my-6)
+                    elseif (m.impactT or 0) > 0 then
+                        local frac = m.impactT/0.35
+                        love.graphics.setColor(1, 0.45, 0.30, 0.55*frac)
+                        love.graphics.ellipse("fill", m.x, GROUND_Y-2, 90, 16, 14)
+                        love.graphics.setColor(1, 0.85, 0.55, 0.85*frac)
+                        love.graphics.ellipse("fill", m.x, GROUND_Y-2, 50, 9, 12)
+                    end
+                end
+            end
+            if boss.shockwaves then
+                for _, sw in ipairs(boss.shockwaves) do
+                    -- crescent-shaped ground wave
+                    love.graphics.setColor(1, 0.45, 0.25, 0.45)
+                    love.graphics.rectangle("fill", sw.x-30, GROUND_Y-30, 60, 30)
+                    love.graphics.setColor(1, 0.85, 0.55, 0.85)
+                    love.graphics.rectangle("fill", sw.x-12, GROUND_Y-22, 24, 22)
+                    love.graphics.setColor(1, 1, 1, 0.95)
+                    love.graphics.rectangle("fill", sw.x-3,  GROUND_Y-18, 6, 18)
+                end
+            end
+            if boss.safeZone then
+                local sz = boss.safeZone
+                if sz.telegraphT and sz.telegraphT > 0 then
+                    local prog = math.max(0, math.min(1, 1 - sz.telegraphT/1.6))
+                    -- red storm wash everywhere
+                    love.graphics.setColor(0.85, 0.20, 0.25, 0.18 + prog*0.30)
+                    love.graphics.rectangle("fill", 0, 0, WORLD_W, WORLD_H)
+                    -- safe circle shows green glow
+                    local pT = 0.55 + 0.45*math.sin(love.timer.getTime()*8)
+                    love.graphics.setColor(0.55, 1.0, 0.45, 0.30 + pT*0.25)
+                    love.graphics.circle("fill", sz.x, sz.y, sz.r+10)
+                    love.graphics.setColor(0.85, 1.0, 0.55, 0.85)
+                    love.graphics.setLineWidth(3)
+                    love.graphics.circle("line", sz.x, sz.y, sz.r)
+                    love.graphics.setLineWidth(1)
+                    -- safe-zone label
+                    love.graphics.setFont(Font.new(13))
+                    love.graphics.setColor(0, 0, 0, 0.65)
+                    love.graphics.printf("SAFE", sz.x-49, sz.y-7, 100, "center")
+                    love.graphics.setColor(0.85, 1.0, 0.55, 0.95)
+                    love.graphics.printf("SAFE", sz.x-50, sz.y-8, 100, "center")
+                elseif (sz.aftermath or 0) > 0 then
+                    local frac = sz.aftermath/0.35
+                    love.graphics.setColor(0.95, 0.30, 0.30, 0.50*frac)
+                    love.graphics.rectangle("fill", 0, 0, WORLD_W, WORLD_H)
+                end
+            end
+            if boss.grabHand then
+                local g = boss.grabHand
+                if g.telegraphT and g.telegraphT > 0 then
+                    local prog = math.max(0, math.min(1, 1 - g.telegraphT/0.90))
+                    -- ground-strip danger between boss.x and g.tx
+                    local x1, x2 = math.min(boss.x, g.tx), math.max(boss.x, g.tx)
+                    love.graphics.setColor(0.30, 0.10, 0.40, 0.25 + prog*0.45)
+                    love.graphics.rectangle("fill", x1-30, GROUND_Y-44, x2-x1+60, 44)
+                    love.graphics.setColor(0.85, 0.45, 1.0, 0.55+prog*0.30)
+                    love.graphics.setLineWidth(2)
+                    love.graphics.rectangle("line", x1-30, GROUND_Y-44, x2-x1+60, 44)
+                    love.graphics.setLineWidth(1)
+                elseif (g.reachT or 0) > 0 then
+                    -- shadow arm extending from boss to target x at ground
+                    local x1 = boss.x
+                    local x2 = g.tx
+                    love.graphics.setColor(0.10, 0.04, 0.18, 0.95)
+                    love.graphics.rectangle("fill",
+                        math.min(x1,x2), GROUND_Y-26,
+                        math.abs(x2-x1)+8, 24)
+                    love.graphics.setColor(0.85, 0.45, 1.0, 0.85)
+                    -- claw at the far tip
+                    local cx = (x1<x2) and (x2+4) or (x2-4)
+                    love.graphics.polygon("fill",
+                        cx, GROUND_Y-28,
+                        cx + ((x1<x2) and 22 or -22), GROUND_Y-40,
+                        cx + ((x1<x2) and 22 or -22), GROUND_Y-2,
+                        cx, GROUND_Y-2)
+                end
+            end
+            if boss.mirrors then
+                for _, mr in ipairs(boss.mirrors) do
+                    local frac = math.max(0, math.min(1, mr.life/2.4))
+                    -- ghost copy of boss body — translucent purple ringed silhouette
+                    love.graphics.setColor(0.55, 0.20, 0.85, 0.30*frac)
+                    love.graphics.circle("fill", mr.x, mr.y, boss.size+12)
+                    love.graphics.setColor(0.85, 0.45, 1.0, 0.55*frac)
+                    love.graphics.circle("line", mr.x, mr.y, boss.size+8)
+                    drawPx(mr.x, mr.y, SPR_BOSS, PAL_BOSS, 6, {0.40*frac, 0.20*frac, 0.85*frac})
+                end
+            end
+
+            -- Phase-flavored aura color. Phase 1: red/orange. Phase 2:
+            -- magenta/violet. Phase 3: searing white-orange + sky-blue rim.
+            local p3 = boss.phase >= 3
+            local auraR, auraG, auraB
+            if     p3 then auraR, auraG, auraB = 1.00, 0.45, 0.20
+            elseif p2 then auraR, auraG, auraB = 0.90, 0.04, 0.38
+            else           auraR, auraG, auraB = 0.80, 0.04, 0.08
+            end
+            love.graphics.setColor(auraR, auraG, auraB, 0.22+pulse*0.14)
             love.graphics.circle("fill",boss.x,boss.y,boss.size+18+pulse*8)
 
             -- orbit ring
-            love.graphics.setColor(p2 and 1.0 or 0.9, 0.12, p2 and 0.55 or 0.18, 0.58)
+            local ringR, ringG, ringB
+            if     p3 then ringR, ringG, ringB = 1.00, 0.85, 0.45
+            elseif p2 then ringR, ringG, ringB = 1.00, 0.12, 0.55
+            else           ringR, ringG, ringB = 0.90, 0.12, 0.18
+            end
+            love.graphics.setColor(ringR, ringG, ringB, 0.58)
             love.graphics.setLineWidth(2.5); love.graphics.circle("line",boss.x,boss.y,boss.size+8)
 
             -- rotating spikes
             for i=0,5 do
                 local sa=boss.spinAngle+i*math.pi/3
-                love.graphics.setColor(p2 and 1 or 0.9, 0.15, p2 and 0.65 or 0.20, 0.72)
+                love.graphics.setColor(ringR, ringG*0.7, ringB*0.7, 0.72)
                 love.graphics.setLineWidth(2)
                 love.graphics.line(boss.x+math.cos(sa)*(boss.size+2), boss.y+math.sin(sa)*(boss.size+2),
                                    boss.x+math.cos(sa)*(boss.size+14+pulse*5), boss.y+math.sin(sa)*(boss.size+14+pulse*5))
+            end
+
+            -- Phase 2: jagged horns rising off the head silhouette.
+            if p2 and not p3 then
+                love.graphics.setColor(0.40, 0.10, 0.50, 1)
+                love.graphics.polygon("fill",
+                    boss.x-22, boss.y-boss.size+6,
+                    boss.x-30, boss.y-boss.size-26,
+                    boss.x-12, boss.y-boss.size-6)
+                love.graphics.polygon("fill",
+                    boss.x+22, boss.y-boss.size+6,
+                    boss.x+30, boss.y-boss.size-26,
+                    boss.x+12, boss.y-boss.size-6)
+                love.graphics.setColor(0.85, 0.45, 1.0, 1)
+                love.graphics.polygon("fill",
+                    boss.x-22, boss.y-boss.size+6,
+                    boss.x-26, boss.y-boss.size-18,
+                    boss.x-15, boss.y-boss.size-4)
+                love.graphics.polygon("fill",
+                    boss.x+22, boss.y-boss.size+6,
+                    boss.x+26, boss.y-boss.size-18,
+                    boss.x+15, boss.y-boss.size-4)
+            end
+
+            -- Phase 3: bat-style wings + glowing rune halo + crown spikes.
+            -- The wings flap with `boss.spinAngle` so they animate alongside
+            -- the rotating spikes. Wings are drawn behind the body so the
+            -- pixel boss reads cleanly in front.
+            if p3 then
+                local flap = math.sin(boss.spinAngle*0.6) * 6
+                local wL = boss.size + 14
+                local wH = boss.size + 22 + flap
+                -- left wing
+                love.graphics.setColor(0.20, 0.05, 0.10, 0.95)
+                love.graphics.polygon("fill",
+                    boss.x-12, boss.y-10,
+                    boss.x-wL, boss.y-wH,
+                    boss.x-wL-14, boss.y-12,
+                    boss.x-wL-4, boss.y+18,
+                    boss.x-wL+8, boss.y+10)
+                love.graphics.setColor(0.55, 0.10, 0.10, 1)
+                love.graphics.polygon("fill",
+                    boss.x-12, boss.y-10,
+                    boss.x-wL+6, boss.y-wH+8,
+                    boss.x-wL+2, boss.y-wH+24,
+                    boss.x-wL+10, boss.y-2)
+                -- right wing
+                love.graphics.setColor(0.20, 0.05, 0.10, 0.95)
+                love.graphics.polygon("fill",
+                    boss.x+12, boss.y-10,
+                    boss.x+wL, boss.y-wH,
+                    boss.x+wL+14, boss.y-12,
+                    boss.x+wL+4, boss.y+18,
+                    boss.x+wL-8, boss.y+10)
+                love.graphics.setColor(0.55, 0.10, 0.10, 1)
+                love.graphics.polygon("fill",
+                    boss.x+12, boss.y-10,
+                    boss.x+wL-6, boss.y-wH+8,
+                    boss.x+wL-2, boss.y-wH+24,
+                    boss.x+wL-10, boss.y-2)
+                -- crown of horns
+                love.graphics.setColor(0.10, 0.05, 0.10, 1)
+                for i = -2, 2 do
+                    local hx = boss.x + i*10
+                    local hy0 = boss.y - boss.size
+                    love.graphics.polygon("fill",
+                        hx-4, hy0+4,
+                        hx,   hy0-22 - math.abs(i)*-2,
+                        hx+4, hy0+4)
+                end
+                love.graphics.setColor(1, 0.78, 0.45, 0.95)
+                for i = -2, 2 do
+                    local hx = boss.x + i*10
+                    local hy0 = boss.y - boss.size
+                    love.graphics.polygon("fill",
+                        hx-2, hy0+2,
+                        hx,   hy0-14,
+                        hx+2, hy0+2)
+                end
+                -- glowing rune halo overhead
+                local hp = 0.55 + 0.45*math.sin(love.timer.getTime()*4)
+                love.graphics.setColor(1, 0.85, 0.45, 0.30 + hp*0.30)
+                love.graphics.circle("line", boss.x, boss.y - boss.size - 38, 22+hp*4)
+                love.graphics.setColor(1, 0.95, 0.65, 0.85)
+                love.graphics.setLineWidth(2)
+                love.graphics.circle("line", boss.x, boss.y - boss.size - 38, 22)
+                love.graphics.setLineWidth(1)
             end
 
             -- parry telegraph: pulsing purple aura behind body
@@ -5108,15 +6061,21 @@ function Game.draw()
                 love.graphics.circle("line", boss.x, boss.y, boss.size+18+pulse*6)
                 love.graphics.setLineWidth(1)
             end
-            -- pixel boss body
+            -- pixel boss body — phase-tinted so the encounter visibly
+            -- shifts between phases. Phase 1: default. Phase 2: violet.
+            -- Phase 3: searing red-orange (corruption form).
+            local bodyTint
             if boss.hitTimer>0 then
                 local k=math.min(1,boss.hitTimer*5)
-                drawPx(boss.x, boss.y, SPR_BOSS, PAL_BOSS, 6, {1+k,1+k,1+k})
+                bodyTint = {1+k, 1+k, 1+k}
             elseif (boss.parryGlow or 0) > 0 then
-                drawPx(boss.x, boss.y, SPR_BOSS, PAL_BOSS, 6, {0.80, 0.50, 1.25})
-            else
-                drawPx(boss.x, boss.y, SPR_BOSS, PAL_BOSS, 6, p2 and {1.15,0.85,1.10} or nil)
+                bodyTint = {0.80, 0.50, 1.25}
+            elseif p3 then
+                bodyTint = {1.55, 0.65, 0.55}
+            elseif p2 then
+                bodyTint = {1.15, 0.85, 1.10}
             end
+            drawPx(boss.x, boss.y, SPR_BOSS, PAL_BOSS, 6, bodyTint)
 
             -- 헤롱헤롱: dizzy stars + tweety birds when stunned
             if (boss.stun or 0) > 0 then
@@ -5800,6 +6759,15 @@ function Game.keypressed(key)
     end
 
     if     key=="escape" or key=="backspace" then Game.goto("menu")
+    elseif key=="down"                       then
+        -- drop-through: pressing Down while standing on a jump-through
+        -- platform releases the player into the gap below for a brief window.
+        if pl._standingPlat and not pl.dead then
+            pl.y = pl._standingPlat.y + 1
+            pl._dropThru = 0.18
+            pl._standingPlat = nil
+            pl.onGround = false
+        end
     elseif key=="up"     or key=="space"     then doJump()
     elseif key=="lctrl"  or key=="rctrl"     then doNormal()
     elseif key=="lshift" or key=="rshift"    then doParry()
