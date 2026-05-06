@@ -1,6 +1,7 @@
 local GameState = require("src.gamestate")
 local Input = require("src.input")
 local Screen = require("src.screen")
+local Sfx = require("src.sfx")
 
 function love.load()
     love.window.setTitle("Chain of Proof")
@@ -11,6 +12,7 @@ function love.load()
     love.graphics.setDefaultFilter("nearest", "nearest")
     love.graphics.setLineStyle("rough")
 
+    Sfx.load()
     Input.load()
     GameState.load()
 end

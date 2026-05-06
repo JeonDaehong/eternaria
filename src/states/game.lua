@@ -1,6 +1,7 @@
 local Input  = require("src.input")
 local Font   = require("src.font")
 local Fx     = require("src.fx")
+local Sfx    = require("src.sfx")
 local Screen = require("src.screen")
 
 local Game = {}
@@ -65,12 +66,24 @@ local function genTownTerrain()
     end
     -- Hand-placed props give the town a recognizable layout. Positions
     -- match WORLD_W ratios so they hold up regardless of room length.
-    -- kind: "lantern" / "well" / "crates" / "barrel"
+    -- kind: "lantern" / "well" / "crates" / "barrel" / "tree" / "house" /
+    --       "flowers" / "stall" / "campfire"
+    terrain.props[#terrain.props+1] = {kind="house",   x = WORLD_W*0.08, color={0.62,0.32,0.20}}
+    terrain.props[#terrain.props+1] = {kind="tree",    x = WORLD_W*0.12, h = 80}
     terrain.props[#terrain.props+1] = {kind="lantern", x = WORLD_W*0.18}
+    terrain.props[#terrain.props+1] = {kind="flowers", x = WORLD_W*0.22}
+    terrain.props[#terrain.props+1] = {kind="house",   x = WORLD_W*0.26, color={0.55,0.40,0.24}}
     terrain.props[#terrain.props+1] = {kind="crates",  x = WORLD_W*0.30}
+    terrain.props[#terrain.props+1] = {kind="campfire",x = WORLD_W*0.36}
+    terrain.props[#terrain.props+1] = {kind="stall",   x = WORLD_W*0.45}
     terrain.props[#terrain.props+1] = {kind="well",    x = WORLD_W*0.50}
+    terrain.props[#terrain.props+1] = {kind="flowers", x = WORLD_W*0.55}
+    terrain.props[#terrain.props+1] = {kind="tree",    x = WORLD_W*0.62, h = 90}
+    terrain.props[#terrain.props+1] = {kind="house",   x = WORLD_W*0.66, color={0.50,0.30,0.18}}
     terrain.props[#terrain.props+1] = {kind="lantern", x = WORLD_W*0.70}
     terrain.props[#terrain.props+1] = {kind="barrel",  x = WORLD_W*0.78}
+    terrain.props[#terrain.props+1] = {kind="flowers", x = WORLD_W*0.82}
+    terrain.props[#terrain.props+1] = {kind="tree",    x = WORLD_W*0.92, h = 70}
     -- Tutorial sign just before the dungeon portal at WORLD_W*0.85.
     terrain.props[#terrain.props+1] = {
         kind="sign",
@@ -258,6 +271,49 @@ local KIND_VIS = {
             y = {0.95, 0.75, 0.25},
         },
     },
+    -- Bomber: spherical creature with a fuse, charges the player and
+    -- explodes on contact or when its fuse runs out.
+    bomber = {
+        sprite = {
+            "....yy....",
+            "...yYYy...",
+            "..oooooo..",
+            ".oOOOOOOo.",
+            ".oOBBOBOo.",
+            ".oOOOOOOo.",
+            ".oOOOOOOo.",
+            "..oooooo..",
+            "...oooo...",
+            "....oo....",
+        },
+        palette = {
+            o = {0.20, 0.10, 0.04},   -- dark fuse-bomb outline
+            O = {0.85, 0.45, 0.15},   -- orange body
+            B = {0.05, 0.03, 0.05},   -- eyes
+            y = {1.00, 0.95, 0.45},   -- bright fuse
+            Y = {1.00, 0.55, 0.15},
+        },
+    },
+    -- Wraith: thin shadowy assassin, blink-teleports, shadow trail.
+    wraith = {
+        sprite = {
+            "...kkkkk....",
+            "..kKKKKKk...",
+            ".kKKKpKKKk..",
+            ".kKpppKKKk..",
+            "..kKKKKKk...",
+            "...kKKkk....",
+            "....kkk.....",
+            "....kk......",
+            "...kk.......",
+            "...k........",
+        },
+        palette = {
+            k = {0.05, 0.02, 0.10},
+            K = {0.30, 0.10, 0.45},
+            p = {0.85, 0.45, 1.00},
+        },
+    },
 }
 
 -- Boss sprite — 14x14 dark demon
@@ -349,6 +405,14 @@ local game = {
     _itemNames = {},
     pickups = {},
     toasts  = {},
+    -- ── Mode + roguelike map ──
+    -- mode == "play" runs the side-scroll world. mode == "map" pauses the
+    -- world and renders the layer-graph map screen instead.
+    mode = "play",
+    -- map persists across rooms within a floor: {floor, layers={...},
+    -- currentLayer, currentNode, mapTime} — see game.generateMap.
+    map = nil,
+    mapHover = nil,    -- node currently hovered (for highlight)
 }
 
 local function addHitStop(t)
@@ -471,15 +535,40 @@ end
 
 local ROOM_NAMES = {
     town     = "고요한 마을",
-    entry    = "층 입구",
+    entry    = "지하 던전",
+    map      = "층 지도",
     combat   = "잡몹 구역",
     trap     = "함정의 방",
     merchant = "떠돌이 상인",
     event    = "수상한 사건",
     special  = "특수 적 출현",
+    rest     = "모닥불",
     boss     = "보스의 방",
 }
 local SIDE_ROOM_TYPES = {"combat","trap","merchant","event","special"}
+
+-- Map node icons / labels (for the roguelike layer-graph). Phase-dependent
+-- symbols + a Korean caption shown under the node when hovered.
+local NODE_TYPES = {
+    combat   = {icon="⚔",  name="전투",     color={0.95,0.40,0.40}},
+    elite    = {icon="☠",  name="정예",     color={0.85,0.20,0.85}},
+    event    = {icon="?",  name="이벤트",   color={0.55,0.85,1.00}},
+    shop    = {icon="$",  name="상점",      color={1.00,0.85,0.30}},
+    treasure = {icon="✦",  name="보물",     color={1.00,0.65,0.20}},
+    rest     = {icon="✿",  name="모닥불",   color={0.55,0.95,0.55}},
+    boss     = {icon="◉",  name="보스",     color={1.00,0.20,0.30}},
+}
+-- Map node type → loadable room key. Most map directly; "elite" reuses the
+-- existing "special" room which spawns an oversized champion.
+local NODE_TO_KEY = {
+    combat   = "combat",
+    elite    = "special",
+    event    = "event",
+    shop    = "merchant",
+    treasure = "trap",
+    rest     = "rest",
+    boss     = "boss",
+}
 
 -- ── Player ───────────────────────────────────────────────────────
 -- facing is constrained to {0, math.pi} (right / left). All cone/line/
@@ -551,8 +640,42 @@ local function spawnBoss()
         -- ground-locked at the end of updateBoss.
         flying      = false,
         flyTargetX  = WORLD_W*0.75, flyTargetY = SS.GROUND_Y - 42,
+        -- ── 전음 (telepathy) line currently shown ──
+        -- {text=, t=, T=, hold=, fade=, color={r,g,b}, played=false}
+        -- Drawn screen-space. Set during the "telepathLine" state, kept
+        -- briefly afterwards so it lingers as the pattern starts.
+        telepath = nil,
+        -- Counts how many telepathy patterns have already fired so we
+        -- don't spam the player with one every roll.
+        telepathCount = 0,
     }
 end
+
+-- ── Boss 전음 (telepathy) catalogue ──────────────────────────────────
+-- Each entry: {line, color={r,g,b}, kind} where kind is the boss state
+-- the dialog transitions into when the line finishes. A handful of these
+-- intentionally have NO range telegraph — the line itself is the warning,
+-- you have to learn the pattern shape.
+local TELEPATHY = {
+    {line = "너는 죽게 될 것이다!!",
+     color = {1.00, 0.20, 0.25}, kind = "tpTriSweepLR",
+     subtitle = "[좌-우-좌]"},
+    {line = "너는 파멸할 것이다!!",
+     color = {1.00, 0.20, 0.25}, kind = "tpTriSweepRL",
+     subtitle = "[우-좌-우]"},
+    {line = "심연이 너를 부른다...",
+     color = {0.65, 0.20, 1.00}, kind = "tpPhantomDive",
+     subtitle = "[그림자가 위에서 떨어진다]"},
+    {line = "도망갈 곳은 없다!",
+     color = {1.00, 0.45, 0.15}, kind = "tpOmenStrike",
+     subtitle = "[발 밑을 조심하라]"},
+    {line = "어둠이 모든 것을 삼킨다...",
+     color = {0.70, 0.15, 0.85}, kind = "tpRingPulse",
+     subtitle = "[사방에서]"},
+    {line = "지나간 자리에 무덤이 솟으리라!",
+     color = {0.95, 0.25, 0.30}, kind = "tpScarBurst",
+     subtitle = "[흔적을 따라가라]"},
+}
 
 -- ── Combo ────────────────────────────────────────────────────────
 local combo = {n=0, timer=0, scale=1}
@@ -570,6 +693,7 @@ local function damagePlayer(dmg, fromAngle)
     Fx.playerHit(pl.x, pl.y, fromAngle)
     Fx.floatText(pl.x-10, pl.y-pl.size-22, "-"..dmg, 1, 0.25, 0.25, 26)
     addHitStop(0.10)
+    Sfx.play("hurt", {pitch = 0.9 + math.random()*0.2})
     if pl.hp <= 0 then
         pl.dead=true; pl.deathTimer=2.5
         game.stats.deaths = game.stats.deaths + 1
@@ -577,6 +701,7 @@ local function damagePlayer(dmg, fromAngle)
         Fx.flash(1, 0.05, 0.05, 0.95, 0.55)
         Fx.shake(46, 0.65)
         addHitStop(0.16)
+        Sfx.play("boom", {pitch = 0.7})
     end
 end
 
@@ -597,6 +722,11 @@ local function hitEnemy(e, angle, power)
     Fx.hitSpark(hx, hy, angle, crit)
     Fx.shake(crit and 12 or 8, 0.10)
     addHitStop(crit and 0.07 or 0.045)
+    if crit then
+        Sfx.play("crit", {pitch = 0.95 + math.random()*0.15})
+    else
+        Sfx.play("hit", {pitch = 0.85 + math.random()*0.30})
+    end
     -- damage number (red, or gold for crits) + smaller combo tag below.
     -- Jitter spreads back-to-back hits so a 5-HIT doesn't render as one
     -- unreadable cluster.
@@ -614,6 +744,7 @@ local function hitEnemy(e, angle, power)
         e.dead=true; e.respawn=2.2
         game.stats.kills = game.stats.kills + 1
         Fx.deathBurst(e.x, e.y); Fx.shake(14, 0.18); addHitStop(0.07)
+        Sfx.play("enemyDie", {pitch = 0.85 + math.random()*0.30})
     end
 end
 
@@ -640,6 +771,11 @@ local function hitBoss(angle, power)
     Fx.hitSpark(hx, hy, angle, true)
     Fx.shake(crit and 16 or 11, 0.12)
     addHitStop(crit and 0.09 or 0.06)
+    if crit then
+        Sfx.play("crit", {pitch = 0.85 + math.random()*0.15, volume = 1.1})
+    else
+        Sfx.play("hit", {pitch = 0.70 + math.random()*0.20, volume = 1.0})
+    end
     -- Apply damage to the row stack. A single hit can pierce multiple rows
     -- when overflow is large (carries over). Each row break flashes.
     local rowsBroken = 0
@@ -667,6 +803,8 @@ local function hitBoss(angle, power)
                     Fx.deathBurst(boss.x-30, boss.y+40)
                     Fx.flash(1, 0.5, 0.1, 0.95, 0.55)
                     Fx.shake(50, 0.85); addHitStop(0.18)
+                    Sfx.play("roar", {pitch = 0.7, volume = 1.2})
+                    Sfx.play("boom", {pitch = 0.85, volume = 1.0})
                     dealt = 0
                 else
                     boss.phase    = boss.phase + 1
@@ -700,6 +838,7 @@ local function hitBoss(angle, power)
                     Fx.flash(1, 0.20, 0.05, 0.85, 0.45)
                     Fx.shake(40, 0.55); addHitStop(0.18)
                     Fx.swordSwing(boss.x, boss.y)
+                    Sfx.play("roar", {pitch = 0.85 + (boss.phase-1)*0.10, volume = 1.15})
                     Fx.floatText(boss.x-80, boss.y-boss.size-60,
                         "PHASE "..boss.phase, 1, 0.3, 0.1, 30)
                     -- intermission
@@ -1168,6 +1307,8 @@ local function tryParry(fromAngle, atX, atY)
         Fx.flash(1.0, 0.92, 0.50, 0.55, 0.20)
         Fx.shake(18, 0.20)
         addHitStop(0.22)
+        Sfx.play("parry", {volume = 1.15, pitch = 1.05})
+        Sfx.play("crit", {volume = 0.65, pitch = 1.30})
         -- gold burst around the player for clarity
         for i = 1, 26 do
             local ba = math.random()*math.pi*2
@@ -1181,6 +1322,7 @@ local function tryParry(fromAngle, atX, atY)
     else
         Fx.floatText(pl.x-30, pl.y-pl.size-32, "PARRY!", 0.50, 1, 1, 26)
         addHitStop(0.12)
+        Sfx.play("parry", {volume = 0.85, pitch = 0.95})
     end
     return true
 end
@@ -1208,6 +1350,9 @@ local function doJump()
     -- launch puff at feet
     Fx.runDust(pl.x-8, pl.y + pl.size*0.4, -160, -40)
     Fx.runDust(pl.x+8, pl.y + pl.size*0.4,  160, -40)
+    -- second jump = brighter chirp so the air-jump reads as distinct
+    local doubled = (pl.jumpsLeft + 1) < SS.MAX_JUMPS
+    Sfx.play("jump", {pitch = doubled and 1.25 or 0.95, volume = 0.6})
 end
 
 -- ── 강타 base + variants ─────────────────────────────────────────
@@ -1913,6 +2058,15 @@ local function updateBoss(dt)
     b.hitTimer=math.max(0,b.hitTimer-dt)
     b.spinAngle=b.spinAngle+dt*(2.8+(b.phase-1)*1.4)
     b.timer=b.timer-dt
+    -- Telepathy line decay (drawn screen-space). Stays bright until 'hold',
+    -- then fades. Cleared once it has been "played" and the timer ran out
+    -- so it doesn't linger forever between patterns.
+    if b.telepath then
+        b.telepath.t = math.max(0, b.telepath.t - dt)
+        if b.telepath.t <= 0 and b.telepath.played then
+            b.telepath = nil
+        end
+    end
 
     if b.state=="intro" then
         b.vx=b.vx*0.85; b.vy=b.vy*0.85
@@ -1950,6 +2104,33 @@ local function updateBoss(dt)
 
     elseif b.state=="idle" then
         b.vx=b.vx*0.82; b.vy=b.vy*0.82
+        -- ── 전음 (telepathy) roll ────────────────────────────────────
+        -- Phase 2+ has a chance per idle roll to deliver a voiceline-style
+        -- attack. The line itself is the warning (no in-world telegraph),
+        -- which puts pressure on the player to read the words and react.
+        -- Cooldown so we don't spam two in a row.
+        b.telepathCD = math.max(0, (b.telepathCD or 0) - dt)
+        -- Phase-aware odds: phase 1 also gets the lines so the mechanic is
+        -- visible early. Higher phases are noisier overall.
+        local odds = (b.phase == 1) and 0.28 or 0.40
+        local canTelepath = (b.telepathCD <= 0) and (math.random() < odds)
+        if canTelepath then
+            local pick = TELEPATHY[math.random(#TELEPATHY)]
+            b.telepath = {
+                text = pick.line, sub = pick.subtitle,
+                t = 1.20, T = 1.20, hold = 0.45,
+                color = pick.color,
+                next = pick.kind, played = false,
+            }
+            b.telepathCD = 7.0 + math.random()*4.0
+            b.state = "telepathLine"; b.timer = 1.20
+            -- audio + screen flash so the line lands hard
+            Sfx.play("telepath", {volume = 0.95, pitch = 0.95 + math.random()*0.10})
+            Fx.flash(pick.color[1]*0.45, pick.color[2]*0.25, pick.color[3]*0.45, 0.42, 0.30)
+            Fx.shake(8, 0.18)
+            return
+        end
+
         -- Ultimate trigger: once per phase, when row stack drops below 30%.
         -- Bypasses normal pattern selection; ult sets its own state/timer.
         local ultThreshold = math.max(1, math.floor((b.rowsInitial or 1) * 0.30))
@@ -2726,6 +2907,302 @@ local function updateBoss(dt)
         if b.timer <= 0 then
             b.state = "idle"; b.timer = 0.7
         end
+
+    -- ── 전음 (telepathy) line + no-telegraph patterns ──────────────
+    elseif b.state == "telepathLine" then
+        -- Boss anchors. Glowing aura. The full-screen line is drawn from
+        -- Game.draw. When the timer drops past 'hold' we begin executing
+        -- the pattern — but the line stays visible during the early hits
+        -- so the player gets a brief read window after it appears.
+        b.vx = b.vx * 0.55; b.vy = b.vy * 0.55
+        b.parryGlow = math.max(b.parryGlow or 0, 0.55)
+        if b.timer <= 0 and b.telepath and not b.telepath.played then
+            b.telepath.played = true
+            local nx = b.telepath.next
+            -- Setup per-pattern state and transition. Each branch picks
+            -- its own follow-up timer.
+            if nx == "tpTriSweepLR" or nx == "tpTriSweepRL" then
+                local lr = (nx == "tpTriSweepLR")
+                b.tpSweep = {
+                    -- 3 sweeps: directions encoded as +1 (right) / -1 (left)
+                    dirs   = lr and {-1, 1, -1} or {1, -1, 1},
+                    step   = 0,
+                    delay  = 0.0,
+                    speed  = 1500 + (b.phase-1)*200,
+                    yOff   = 0,
+                    spawnEdge = true,  -- snap to far edge before each pass
+                }
+                b.state = "tpTriSweep"; b.timer = 0.05
+            elseif nx == "tpPhantomDive" then
+                -- Boss vanishes (afterimage), reappears 90px above player y,
+                -- 360px overhead and drops straight down. Single shadow on
+                -- the floor as the only floor cue. Player must move sideways
+                -- — no telegraph rectangle.
+                Fx.afterimage(b.x, b.y, b.size, 0.85, 0.30, 1.00)
+                Fx.flash(0.45, 0.20, 0.85, 0.35, 0.20)
+                b.tpDive = {
+                    targetX = pl.x,
+                    fallSpeed = 0,
+                    impactedT = 0,
+                }
+                b.x = pl.x
+                b.y = 60
+                b.state = "tpPhantomDive"; b.timer = 1.6
+            elseif nx == "tpOmenStrike" then
+                -- 5 rapid invisible explosions across the floor. ~0.30s
+                -- before each one a faint dust puff is the ONLY tell.
+                b.tpOmens = {}
+                local n = 6
+                for i = 1, n do
+                    b.tpOmens[i] = {
+                        x = 220 + (i-1)*(WORLD_W-440)/(n-1)
+                              + (math.random()-0.5)*120,
+                        delay = 0.20 + (i-1)*0.28,
+                        fired = false, hit = false,
+                    }
+                end
+                b.state = "tpOmenStrike"; b.timer = 2.6
+            elseif nx == "tpRingPulse" then
+                -- Boss inhales then bursts a 360° wave with NO ring telegraph.
+                -- Players have to back off the moment the line ends.
+                b.tpRing = {fired = false, count = 18 + (b.phase-1)*4}
+                b.state = "tpRingPulse"; b.timer = 0.55
+            elseif nx == "tpScarBurst" then
+                -- Boss dashes leaving "scars" (faint marks) along its trail
+                -- which detonate ~0.6s later for big damage. The dash itself
+                -- is fast + has only a flicker tell.
+                b.tpScars = {}
+                b.state = "tpScarBurst"; b.timer = 0.30
+                b.dashAngle = (pl.x >= b.x) and 0 or math.pi
+            else
+                b.state = "idle"; b.timer = 0.4
+            end
+        end
+
+    elseif b.state == "tpTriSweep" then
+        -- 3-sweep dash chain. NO range indicator — the player double-jumps
+        -- to vacate the line. Each pass: snap to opposite edge, charge.
+        b.vx = b.vx * 0.6; b.vy = 0
+        local s = b.tpSweep
+        if s then
+            s.delay = s.delay - dt
+            if s.delay <= 0 then
+                s.step = s.step + 1
+                if s.step > #s.dirs then
+                    b.tpSweep = nil
+                    b.state = "idle"; b.timer = 0.7
+                else
+                    local dir = s.dirs[s.step]
+                    -- snap boss to opposite edge so the entire room is the lane
+                    if dir > 0 then
+                        b.x = b.size + 90
+                    else
+                        b.x = WORLD_W - b.size - 90
+                    end
+                    b.y = GROUND_Y - b.size
+                    b.dashAngle = (dir > 0) and 0 or math.pi
+                    -- short anticipation flicker (no rect, just a screen flash)
+                    Fx.flash(0.95, 0.30, 0.30, 0.22, 0.10)
+                    Fx.shake(10, 0.10)
+                    Sfx.play("swing", {volume = 0.85, pitch = 0.85})
+                    b._tpActive = true
+                    s.delay = 0.55
+                end
+            end
+            if b._tpActive then
+                -- charge across, leave afterimages, hit on contact
+                b.vx = math.cos(b.dashAngle) * s.speed
+                b.trailT = b.trailT - dt
+                if b.trailT <= 0 then
+                    b.trailT = 0.014
+                    Fx.afterimage(b.x, b.y, b.size, 0.95, 0.20, 0.30)
+                end
+                if pl.invTimer <= 0 and not pl.dead
+                   and math.abs(pl.x - b.x) < b.size + pl.size
+                   and math.abs(pl.y - b.y) < b.size + pl.size + 4 then
+                    damagePlayer(DMG.bossDash, b.dashAngle)
+                    Fx.qStrike(b.x, b.y, b.dashAngle)
+                end
+                -- exit when boss leaves the arena along its sweep direction
+                local edgeL = b.size + 90
+                local edgeR = WORLD_W - b.size - 90
+                if (b.dashAngle == 0 and b.x >= edgeR - 4)
+                   or (b.dashAngle == math.pi and b.x <= edgeL + 4) then
+                    b._tpActive = false
+                    b.vx = 0
+                end
+            end
+        end
+
+    elseif b.state == "tpPhantomDive" then
+        -- Plummet straight down. Floor shows a soft growing shadow disc as
+        -- the only impact cue. Player has to move OFF that x.
+        b.vx = 0
+        if b.tpDive then
+            b.tpDive.fallSpeed = (b.tpDive.fallSpeed or 0) + 2400 * dt
+            if b.tpDive.fallSpeed > 2200 then b.tpDive.fallSpeed = 2200 end
+            b.x = b.tpDive.targetX
+            b.y = b.y + b.tpDive.fallSpeed * dt
+            if b.y >= GROUND_Y - b.size then
+                b.y = GROUND_Y - b.size
+                Fx.shake(40, 0.50)
+                Fx.flash(0.55, 0.15, 0.85, 0.55, 0.30)
+                Sfx.play("boom", {pitch = 0.7, volume = 1.1})
+                if pl.invTimer <= 0 and not pl.dead
+                   and math.abs(pl.x - b.x) < 130 then
+                    damagePlayer(DMG.bossDive, math.atan2(0, pl.x - b.x))
+                end
+                for k = 1, 28 do
+                    local ka = math.random()*math.pi
+                    Fx.particle(b.x, GROUND_Y - 4,
+                        math.cos(ka-math.pi)*220+(math.random()-0.5)*120,
+                        -math.sin(ka)*240 - 90,
+                        0.55, 5+math.random()*4, 0.55, 0.20, 0.85, 1.0)
+                end
+                b.tpDive = nil
+                b.state = "idle"; b.timer = 0.85
+            end
+        else
+            b.state = "idle"; b.timer = 0.4
+        end
+
+    elseif b.state == "tpOmenStrike" then
+        -- Detonations along the floor. Each one fires ~0.30s after a tiny
+        -- dust cue. Player learns the cadence and side-hops between hits.
+        b.vx = b.vx * 0.85; b.vy = 0
+        if b.tpOmens then
+            local stillBusy = false
+            for _, om in ipairs(b.tpOmens) do
+                if not om.fired then
+                    stillBusy = true
+                    om.delay = om.delay - dt
+                    -- soft warning puff in the last 0.30s — easy to miss if
+                    -- you're not paying attention; deliberate ambiguity.
+                    if om.delay > 0 and om.delay < 0.30 and math.random() < dt*30 then
+                        local px = om.x + (math.random()-0.5)*30
+                        Fx.particle(px, GROUND_Y - 2,
+                            (math.random()-0.5)*60, -90 - math.random()*60,
+                            0.25, 3+math.random()*2, 0.85, 0.55, 0.20, 0.85)
+                    end
+                    if om.delay <= 0 then
+                        om.fired = true
+                        Fx.shake(18, 0.18)
+                        Fx.flash(1, 0.55, 0.15, 0.35, 0.18)
+                        Sfx.play("boom", {pitch = 1.05, volume = 0.85})
+                        if pl.invTimer <= 0 and not pl.dead
+                           and math.abs(pl.x - om.x) < 70
+                           and pl.y > GROUND_Y - 80 then
+                            damagePlayer(DMG.bossPillar,
+                                math.atan2(pl.y - GROUND_Y, pl.x - om.x))
+                        end
+                        for k = 1, 18 do
+                            local ka = math.random()*math.pi
+                            Fx.particle(om.x, GROUND_Y - 4,
+                                math.cos(ka-math.pi)*220+(math.random()-0.5)*120,
+                                -math.sin(ka)*220 - 60,
+                                0.45, 4+math.random()*3, 1.0, 0.55, 0.20, 1.0)
+                        end
+                    end
+                end
+            end
+            if (not stillBusy) or b.timer <= 0 then
+                b.tpOmens = nil
+                b.state = "idle"; b.timer = 0.7
+            end
+        end
+
+    elseif b.state == "tpRingPulse" then
+        -- Inhale (0.55s) then a single full-circle wave. No ring outline
+        -- shown; you back off when you hear the line.
+        b.vx = b.vx * 0.7; b.vy = 0
+        if math.random() < dt*40 then
+            local a = math.random()*math.pi*2
+            Fx.particle(b.x + math.cos(a)*120, b.y + math.sin(a)*120,
+                -math.cos(a)*240, -math.sin(a)*240,
+                0.30, 4, 0.65, 0.20, 0.95, 1.0)
+        end
+        if b.timer <= 0 and b.tpRing and not b.tpRing.fired then
+            b.tpRing.fired = true
+            local n = b.tpRing.count
+            for i = 0, n-1 do
+                fireBossProj(i*math.pi*2/n + math.random()*0.04, 0.95,
+                             DMG.bossProj, "shadow")
+            end
+            Fx.flash(0.65, 0.25, 1.00, 0.55, 0.25)
+            Fx.shake(22, 0.25)
+            Sfx.play("roar", {volume = 0.85, pitch = 1.05})
+            b.tpRing = nil
+            b.state = "idle"; b.timer = 0.85
+        end
+
+    elseif b.state == "tpScarBurst" then
+        -- Boss dashes once horizontally; every 60px it stamps a "scar" mark
+        -- on the floor. After the dash ends, all scars detonate together.
+        local s = b.tpScars
+        if s and not s.dashing then
+            s.dashing = true
+            s.lastX = b.x
+            s.spawnEvery = 70
+            Fx.flash(1, 0.30, 0.30, 0.30, 0.16)
+            Sfx.play("swing", {volume = 0.75, pitch = 1.10})
+        end
+        if s and s.dashing and not s.dashDone then
+            local dspd = 1300
+            b.vx = math.cos(b.dashAngle)*dspd; b.vy = 0
+            b.trailT = b.trailT - dt
+            if b.trailT <= 0 then
+                b.trailT = 0.012
+                Fx.afterimage(b.x, b.y, b.size, 0.95, 0.25, 0.30)
+            end
+            if math.abs(b.x - s.lastX) >= s.spawnEvery then
+                s.lastX = b.x
+                s[#s+1] = {x = b.x, t = 0.55, fired = false}
+            end
+            -- end conditions: hit a wall or 0.55s elapsed since dash start
+            local edgeL = b.size + 90
+            local edgeR = WORLD_W - b.size - 90
+            s.dashTime = (s.dashTime or 0) + dt
+            if (b.x <= edgeL+4) or (b.x >= edgeR-4) or s.dashTime >= 0.55 then
+                s.dashDone = true
+                b.vx = 0
+            end
+        end
+        -- detonate scars
+        if s and s.dashDone then
+            local stillBusy = false
+            for _, sc in ipairs(s) do
+                if type(sc) == "table" then
+                    if not sc.fired then
+                        sc.t = sc.t - dt
+                        if sc.t <= 0 then
+                            sc.fired = true
+                            Fx.shake(14, 0.14)
+                            Fx.flash(1, 0.55, 0.20, 0.30, 0.16)
+                            Sfx.play("boom", {pitch = 0.9, volume = 0.75})
+                            if pl.invTimer<=0 and not pl.dead
+                               and math.abs(pl.x - sc.x) < 80
+                               and pl.y > GROUND_Y - 90 then
+                                damagePlayer(DMG.bossPillar,
+                                    math.atan2(pl.y - GROUND_Y, pl.x - sc.x))
+                            end
+                            for k = 1, 14 do
+                                local ka = math.random()*math.pi
+                                Fx.particle(sc.x, GROUND_Y - 4,
+                                    math.cos(ka-math.pi)*200+(math.random()-0.5)*120,
+                                    -math.sin(ka)*200 - 60,
+                                    0.45, 4+math.random()*3, 1.0, 0.55, 0.20, 1.0)
+                            end
+                        else
+                            stillBusy = true
+                        end
+                    end
+                end
+            end
+            if not stillBusy then
+                b.tpScars = nil
+                b.state = "idle"; b.timer = 0.7
+            end
+        end
     end
 
     -- ── Ground / fly anchor ──────────────────────────────────────
@@ -2776,7 +3253,7 @@ end
 -- lands with feet on the ground.
 local function spawnEnemyAt(x, y, opts)
     opts = opts or {}
-    local kind = opts.kind or "melee"  -- "melee" | "archer" | "brute"
+    local kind = opts.kind or "melee"  -- "melee" | "archer" | "brute" | "bomber" | "wraith"
     local size, speed, hp, scale
     if kind == "archer" then
         size  = opts.size or 16
@@ -2788,6 +3265,16 @@ local function spawnEnemyAt(x, y, opts)
         speed = opts.speed or 36      -- slow but commits hard
         hp    = opts.hp or 7
         scale = opts.spriteScale or 5
+    elseif kind == "bomber" then
+        size  = opts.size or 18
+        speed = opts.speed or 110     -- chases fast
+        hp    = opts.hp or 2
+        scale = opts.spriteScale or 4
+    elseif kind == "wraith" then
+        size  = opts.size or 18
+        speed = opts.speed or 80      -- normal walk; teleports for the rest
+        hp    = opts.hp or 3
+        scale = opts.spriteScale or 4
     else  -- melee goblin (existing behavior)
         size  = opts.size or (16+math.floor(math.random()*8))
         speed = opts.speed or (44+math.random()*54)
@@ -2807,6 +3294,13 @@ local function spawnEnemyAt(x, y, opts)
                kind=nil, angle=0, parryable=false},
         parryGlow = 0,
     }
+    if kind == "bomber" then
+        -- internal fuse — explodes when timer drops to 0 OR on contact
+        e.fuse = 4.5 + math.random()*1.5
+    elseif kind == "wraith" then
+        -- short cooldown between blink-teleports
+        e.blinkT = 1.5 + math.random()*1.0
+    end
     -- archer prefers to stay rooted; brute stays close and slams.
     e.homeX = x
     return e
@@ -2862,6 +3356,9 @@ loadRoom = function(area, key, floor)
     game.titleT  = 2.4
     game.portalCD= 0.50
     game.eventMsg= nil
+    -- Default: side-scroll play mode. The dungeon "entry" key flips this
+    -- into "map" mode (handled below).
+    game.mode    = "play"
 
     -- side-scroll: world is always one-screen tall, length varies by room.
     -- The ground line (GROUND_Y) is fixed; everything walkable rests on it.
@@ -2897,8 +3394,10 @@ loadRoom = function(area, key, floor)
         genTownTerrain()
         addPortal(WORLD_W*0.85, PORTAL_Y, {area="dungeon",key="entry",floor=1},
                   "지하 던전 입구", PAL_PORTAL_PURPLE)
-        npcs[#npcs+1] = {x=WORLD_W*0.40, y=NPC_Y, sprite=SPR_NPC, palette=PAL_NPC, label="여관주인"}
+        npcs[#npcs+1] = {x=WORLD_W*0.36, y=NPC_Y, sprite=SPR_NPC, palette=PAL_NPC, label="여관주인"}
+        npcs[#npcs+1] = {x=WORLD_W*0.46, y=NPC_Y, sprite=SPR_NPC, palette=PAL_NPC, label="떠돌이 학자"}
         npcs[#npcs+1] = {x=WORLD_W*0.60, y=NPC_Y, sprite=SPR_NPC, palette=PAL_NPC, label="대장장이"}
+        npcs[#npcs+1] = {x=WORLD_W*0.74, y=NPC_Y, sprite=SPR_NPC, palette=PAL_NPC, label="문지기"}
         return
     end
 
@@ -2906,27 +3405,39 @@ loadRoom = function(area, key, floor)
     genDungeonTerrain()
 
     if key == "entry" then
-        local pool = {}
-        for _,t in ipairs(SIDE_ROOM_TYPES) do pool[#pool+1] = t end
-        for i = 1, 3 do
-            local idx = math.random(#pool)
-            local t   = table.remove(pool, idx)
-            local px  = WORLD_W*0.28 + (i-1)*(WORLD_W*0.18)
-            addPortal(px, PORTAL_Y, {area="dungeon",key=t}, ROOM_NAMES[t], PAL_PORTAL_BLUE)
+        -- Entry no longer renders a side-scroll portal grid. We swap into
+        -- map mode and render the layer-graph instead. The map persists
+        -- across rooms within a floor; a new floor regenerates it.
+        if (not game.map) or (game.map.floor ~= game.floor) then
+            game.generateMap(game.floor)
         end
-        addPortal(WORLD_W*0.92, PORTAL_Y, {area="dungeon",key="boss"},
-                  "보스의 방", PAL_PORTAL_GOLD)
-        addPortal(WORLD_W*0.06, PORTAL_Y, {area="town",key="town"},
-                  "마을 귀환", PAL_PORTAL_PURPLE)
+        game.mode = "map"
+        game.title = (game.floor.."층  지도")
+        game.titleT = 1.4
+        return
+
+    elseif key == "rest" then
+        -- Campfire room: heal 30% HP on touch of the bonfire pickup, then
+        -- a return portal opens. Empty otherwise.
+        game.pickups[#game.pickups+1] = {
+            x = WORLD_W*0.50, y = GROUND_Y - 22, r = 32,
+            kind = "rest",
+            taken = false, openT = 0,
+            label = "모닥불에 손을 쬔다",
+        }
+        addPortal(WORLD_W*0.92, PORTAL_Y, {area="dungeon",key="entry"},
+                  "복귀", PAL_PORTAL_PURPLE)
 
     elseif key == "combat" then
-        -- Combat rooms now mix: melee goblins (front line), 1-2 archers
-        -- on the back line, and 0-1 brutes from floor 2 onward. Spread along
-        -- the room rather than clumped so the player has to traverse + reposition.
+        -- Combat rooms mix: melee goblins, 1-2 archers, 0-1 brutes,
+        -- bombers from floor 2, wraiths from floor 3. Spread along the
+        -- room rather than clumped so the player has to traverse + reposition.
         local fl    = game.floor
         local nMel  = 3 + fl
         local nArch = (fl >= 1) and (1 + math.floor(fl/3)) or 0
         local nBrut = (fl >= 2) and 1 or 0
+        local nBomb = (fl >= 2) and 1 + math.floor((fl-2)/2) or 0
+        local nWrai = (fl >= 3) and 1 + math.floor((fl-3)/2) or 0
         local hpBuff = math.floor(fl/2)
         local span = WORLD_W * 0.55
         local startX = WORLD_W * 0.32
@@ -2945,6 +3456,16 @@ loadRoom = function(area, key, floor)
             local px = WORLD_W * 0.78 + math.random()*60
             enemies[#enemies+1] = spawnEnemyAt(px, GROUND_Y,
                 {kind="brute", hp=7+hpBuff*2})
+        end
+        for i = 1, nBomb do
+            local px = WORLD_W * (0.50 + (i-1)*0.12) + math.random()*40
+            enemies[#enemies+1] = spawnEnemyAt(px, GROUND_Y,
+                {kind="bomber", hp=2+hpBuff})
+        end
+        for i = 1, nWrai do
+            local px = WORLD_W * (0.40 + (i-1)*0.15) + math.random()*40
+            enemies[#enemies+1] = spawnEnemyAt(px, GROUND_Y,
+                {kind="wraith", hp=3+hpBuff})
         end
 
     elseif key == "trap" then
@@ -3055,6 +3576,549 @@ function Game.leave()
     love.mouse.setVisible(true)
 end
 
+-- SFX dispatch routed through `game` so Game.update doesn't have to capture
+-- `Sfx` as a direct upvalue (it sits at Lua's 60-upvalue cap). Helpers
+-- attached to `game` see Sfx via THEIR upvalue chain instead.
+game.sfx = function(name, pitch, volume)
+    Sfx.play(name, {pitch = pitch, volume = volume})
+end
+
+-- Ambient particle emitter for atmosphere. Called once per frame from
+-- Game.update; spawns leaves/embers/butterflies/etc. based on current area.
+-- Lives on `game` so Game.update doesn't add Fx/terrain/cam upvalues.
+game._ambientT = 0
+game.tickAmbient = function(dt)
+    game._ambientT = (game._ambientT or 0) + dt
+    -- bounds of the visible window
+    local x1, x2 = cam.x - 80, cam.x + W + 80
+    if terrain.kind == "town" then
+        -- Drifting leaves: gentle horizontal drift + slow fall
+        if math.random() < dt * 6 then
+            local lx = x1 + math.random() * (x2 - x1)
+            local ly = 60 + math.random() * 200
+            local leafCol = math.random(3)
+            local r, g, b = 0.45, 0.78, 0.30
+            if leafCol == 2 then r, g, b = 1.00, 0.65, 0.30 end
+            if leafCol == 3 then r, g, b = 0.95, 0.85, 0.45 end
+            Fx.particle(lx, ly,
+                (math.random()-0.5)*60 - 24,
+                30 + math.random()*40,
+                3.0 + math.random()*1.5, 3+math.random()*2,
+                r, g, b, 0.85)
+        end
+        -- Pollen / fireflies (warm motes)
+        if math.random() < dt * 8 then
+            local lx = x1 + math.random() * (x2 - x1)
+            local ly = GROUND_Y - 30 - math.random() * 220
+            Fx.particle(lx, ly,
+                (math.random()-0.5)*40,
+                -10 - math.random()*30,
+                2.0, 2 + math.random()*1.5,
+                1.00, 0.92 + math.random()*0.08, 0.55, 0.85)
+        end
+        -- Distant bird silhouettes (rare): tiny dots that drift across
+        if math.random() < dt * 0.7 then
+            local lx = x1 - 30
+            local ly = 80 + math.random() * 80
+            Fx.particle(lx, ly,
+                180 + math.random()*60, (math.random()-0.5)*20,
+                6.0, 2, 0.10, 0.10, 0.12, 0.85)
+        end
+        -- Chimney smoke: emit from house chimneys (positioned via terrain.props)
+        if terrain.props and math.random() < dt * 5 then
+            for _, pp in ipairs(terrain.props) do
+                if pp.kind == "house" and pp.x > x1 and pp.x < x2 and math.random() < 0.35 then
+                    local cx = pp.x + 18
+                    local cy = GROUND_Y - 110
+                    Fx.particle(cx, cy,
+                        (math.random()-0.5)*20 + 10,
+                        -22 - math.random()*16,
+                        2.5, 4 + math.random()*3,
+                        0.55, 0.55, 0.55, 0.55)
+                    break  -- only one chimney smoke per tick
+                end
+            end
+        end
+    elseif terrain.kind == "dungeon" then
+        -- Dungeon: drifting dust motes + faint embers
+        if math.random() < dt * 5 then
+            local lx = x1 + math.random() * (x2 - x1)
+            local ly = GROUND_Y - 20 - math.random() * 320
+            Fx.particle(lx, ly,
+                (math.random()-0.5)*30, (math.random()-0.5)*15,
+                3.0, 2 + math.random(), 0.45, 0.40, 0.50, 0.45)
+        end
+        if math.random() < dt * 1.6 then
+            local lx = x1 + math.random() * (x2 - x1)
+            local ly = GROUND_Y - 4 - math.random() * 80
+            Fx.particle(lx, ly,
+                (math.random()-0.5)*30, -40 - math.random()*40,
+                1.8, 3, 1.0, 0.45, 0.20, 0.85)
+        end
+    end
+end
+
+-- ── Roguelike layer-graph map ────────────────────────────────────
+-- Generated per floor. The graph is laid out in 5 layers:
+--   layer 1 = entry (single root node)
+--   layers 2..4 = procedural mix of combat/elite/event/shop/treasure/rest
+--   layer 5 = boss (single node)
+-- Each node has .next = {indices in next layer} for connections, and a .type
+-- and .visited flag. The player starts at the root; clicking any reachable
+-- node loads the matching room.
+game.generateMap = function(floor)
+    local LAYERS    = 5
+    local layers    = {}
+    -- root
+    layers[1] = {{type="start", x=0.50, y=0.92, next={}}}
+    -- procedural middle layers
+    for L = 2, LAYERS-1 do
+        local nNodes = (L == 3) and 4 or 3   -- middle layer is widest
+        local row = {}
+        for i = 1, nNodes do
+            -- Each layer biases its type pool a bit so deeper layers feel
+            -- different; e.g., last middle layer skews to elites/treasure.
+            local pool
+            if L == 2 then
+                pool = {"combat","combat","event","shop","rest","treasure"}
+            elseif L == 3 then
+                pool = {"combat","combat","elite","event","treasure","rest"}
+            else
+                pool = {"combat","elite","elite","treasure","shop","rest"}
+            end
+            -- ensure variety in a single layer — avoid 3 of the same type
+            local pickType = pool[math.random(#pool)]
+            local same = 0
+            for _, prev in ipairs(row) do
+                if prev.type == pickType then same = same + 1 end
+            end
+            if same >= 2 then
+                pickType = pool[math.random(#pool)]
+            end
+            row[i] = {
+                type = pickType,
+                x    = 0.10 + (i-0.5) * (0.80 / nNodes)
+                       + (math.random()-0.5)*0.04,
+                y    = 0.92 - (L-1) * (0.80 / (LAYERS-1)),
+                next = {},
+                visited = false, locked = false,
+            }
+        end
+        layers[L] = row
+    end
+    -- boss layer
+    layers[LAYERS] = {{type="boss", x=0.50, y=0.10, next={}, boss=true}}
+
+    -- connect: each node in layer L picks 1-2 neighbors in layer L+1.
+    -- We force at least 1 connection from every L node and at least 1
+    -- incoming connection to every L+1 node so the graph is fully reachable.
+    for L = 1, LAYERS-1 do
+        local cur, nxt = layers[L], layers[L+1]
+        local incoming = {}
+        for j = 1, #nxt do incoming[j] = 0 end
+        for i, node in ipairs(cur) do
+            local pickN = (L == LAYERS-1) and #nxt
+                          or (1 + (math.random() < 0.45 and 1 or 0))
+            -- prefer closer-x neighbors so the graph reads cleanly
+            local order = {}
+            for j = 1, #nxt do order[j] = j end
+            table.sort(order, function(a, b)
+                return math.abs(nxt[a].x - node.x) < math.abs(nxt[b].x - node.x)
+            end)
+            for k = 1, math.min(pickN, #order) do
+                local j = order[k]
+                node.next[#node.next+1] = j
+                incoming[j] = incoming[j] + 1
+            end
+        end
+        -- if any L+1 node has no incoming, connect from the closest L node
+        for j = 1, #nxt do
+            if incoming[j] == 0 then
+                local best, bestDx = 1, 1e9
+                for i = 1, #cur do
+                    local dx = math.abs(cur[i].x - nxt[j].x)
+                    if dx < bestDx then best, bestDx = i, dx end
+                end
+                cur[best].next[#cur[best].next+1] = j
+                incoming[j] = incoming[j] + 1
+            end
+        end
+    end
+
+    game.map = {
+        floor       = floor,
+        layers      = layers,
+        currentLayer = 1,
+        currentNode  = 1,
+        mapTime     = 0,
+    }
+    layers[1][1].visited = true
+end
+
+-- Click → reachable node? load corresponding room. Otherwise SFX cue.
+game.mapClick = function(mx, my, button)
+    if not game.map then return end
+    if button ~= 1 then return end
+    local m = game.map
+    local layer = m.layers[m.currentLayer]
+    local cur   = layer[m.currentNode]
+    if not cur then return end
+    -- Hit-test: only nodes in next layer that we are connected to.
+    local nextL = m.layers[m.currentLayer + 1]
+    if not nextL then return end
+    -- screen layout matches game.drawMap — keep these in sync.
+    local mw = W - 220
+    local mh = H - 200
+    local mx0 = (W - mw) * 0.5
+    local my0 = (H - mh) * 0.5 + 30
+    for _, idx in ipairs(cur.next) do
+        local n = nextL[idx]
+        if n then
+            local cx = mx0 + n.x * mw
+            local cy = my0 + n.y * mh
+            local dx = mx - cx; local dy = my - cy
+            if dx*dx + dy*dy < 30*30 then
+                m.currentLayer = m.currentLayer + 1
+                m.currentNode  = idx
+                n.visited = true
+                game.mode = "play"
+                game.sfx("portal", 1.05, 0.85)
+                local key = NODE_TO_KEY[n.type] or "combat"
+                if n.type == "boss" then key = "boss" end
+                loadRoom("dungeon", key, m.floor)
+                return
+            end
+        end
+    end
+    -- click on empty area / non-reachable node
+    game.sfx("ui", 0.6, 0.4)
+end
+
+game.updateMap = function(dt)
+    if not game.map then game.generateMap(game.floor) end
+    game.map.mapTime = (game.map.mapTime or 0) + dt
+    -- track hover for highlight
+    local mx, my = Screen.mouse()
+    game.mapHover = nil
+    local m = game.map
+    local layer = m.layers[m.currentLayer]
+    local cur   = layer[m.currentNode]
+    local nextL = m.layers[m.currentLayer + 1]
+    if not cur or not nextL then return end
+    local mw = W - 220
+    local mh = H - 200
+    local mx0 = (W - mw) * 0.5
+    local my0 = (H - mh) * 0.5 + 30
+    for _, idx in ipairs(cur.next) do
+        local n = nextL[idx]
+        if n then
+            local cx = mx0 + n.x * mw
+            local cy = my0 + n.y * mh
+            local dx = mx - cx; local dy = my - cy
+            if dx*dx + dy*dy < 32*32 then
+                game.mapHover = {layer = m.currentLayer + 1, idx = idx}
+                return
+            end
+        end
+    end
+end
+
+game.drawMap = function()
+    if not game.map then game.generateMap(game.floor) end
+    local m = game.map
+    local time = m.mapTime or 0
+
+    -- Atmospheric backdrop: dark cave gradient + rune glow at the edges.
+    for y = 0, H, 4 do
+        local t = y / H
+        local r = 0.04 + t*0.02
+        local g = 0.02 + t*0.02
+        local b = 0.06 + t*0.06
+        love.graphics.setColor(r, g, b, 1)
+        love.graphics.rectangle("fill", 0, y, W, 4)
+    end
+    -- Drifting embers (procedural, not retained).
+    for i = 0, 36 do
+        local seed = i*1.7 + time*0.3
+        local x = (math.sin(seed*1.3) * 0.5 + 0.5) * W
+        local y = ((seed*40) % H)
+        local a = 0.18 + 0.18 * math.sin(time*1.2 + i)
+        love.graphics.setColor(1.0, 0.55 + 0.15*math.sin(seed), 0.20, a)
+        love.graphics.circle("fill", x, H - y, 1.6)
+    end
+
+    -- Title bar
+    love.graphics.setColor(0, 0, 0, 0.55)
+    love.graphics.rectangle("fill", 0, 0, W, 56)
+    love.graphics.setFont(Font.new(28))
+    love.graphics.setColor(0.95, 0.85, 0.55, 1)
+    love.graphics.printf("지하 던전 — "..m.floor.."층", 0, 14, W, "center")
+    love.graphics.setFont(Font.new(14))
+    love.graphics.setColor(0.65, 0.65, 0.78, 0.85)
+    love.graphics.printf("진행할 방을 선택하세요  ·  ESC 마을로 돌아가기",
+                         0, 42, W, "center")
+
+    -- Layout area
+    local mw = W - 220
+    local mh = H - 200
+    local mx0 = (W - mw) * 0.5
+    local my0 = (H - mh) * 0.5 + 30
+
+    -- Edges (parchment lines): drawn before nodes so nodes overlay.
+    love.graphics.setLineWidth(2)
+    for L = 1, #m.layers - 1 do
+        local layer = m.layers[L]
+        local nextL = m.layers[L+1]
+        for _, node in ipairs(layer) do
+            for _, idx in ipairs(node.next) do
+                local n2 = nextL[idx]
+                if n2 then
+                    local x1 = mx0 + node.x * mw
+                    local y1 = my0 + node.y * mh
+                    local x2 = mx0 + n2.x * mw
+                    local y2 = my0 + n2.y * mh
+                    -- color: bright if it's a path the player just took
+                    local active = (L == m.currentLayer
+                                    and node == layer[m.currentNode])
+                    if node.visited and n2.visited then
+                        love.graphics.setColor(1.00, 0.85, 0.35, 0.85)
+                    elseif active then
+                        local pulse = 0.55 + 0.45*math.sin(time*3 + idx)
+                        love.graphics.setColor(0.95, 0.85, 0.35, 0.40 + 0.30*pulse)
+                    else
+                        love.graphics.setColor(0.55, 0.45, 0.35, 0.30)
+                    end
+                    -- dashed vibe: draw segments
+                    local dx, dy = x2-x1, y2-y1
+                    local len = math.sqrt(dx*dx+dy*dy)
+                    local nx, ny = dx/len, dy/len
+                    local dashLen = 12
+                    local gap = 8
+                    local d = 0
+                    while d < len do
+                        local dE = math.min(d + dashLen, len)
+                        love.graphics.line(x1 + nx*d, y1 + ny*d,
+                                           x1 + nx*dE, y1 + ny*dE)
+                        d = dE + gap
+                    end
+                end
+            end
+        end
+    end
+    love.graphics.setLineWidth(1)
+
+    -- Nodes
+    local cur = m.layers[m.currentLayer][m.currentNode]
+    for L, layer in ipairs(m.layers) do
+        for i, node in ipairs(layer) do
+            local cx = mx0 + node.x * mw
+            local cy = my0 + node.y * mh
+            local def = NODE_TYPES[node.type]
+            local reachable = false
+            if cur and L == m.currentLayer + 1 then
+                for _, idx in ipairs(cur.next) do
+                    if idx == i then reachable = true; break end
+                end
+            end
+            -- backing disc — bigger if reachable so it pops
+            local rr = reachable and 28 or 22
+            if node.visited then rr = 26 end
+            -- glow halo for current/reachable
+            if reachable then
+                local pulse = 0.55 + 0.45*math.sin(time*4 + i)
+                love.graphics.setColor((def and def.color[1] or 1)*0.7,
+                                      (def and def.color[2] or 1)*0.7,
+                                      (def and def.color[3] or 1)*0.7,
+                                      0.20 + 0.30*pulse)
+                love.graphics.circle("fill", cx, cy, rr + 14)
+                love.graphics.setColor((def and def.color[1] or 1),
+                                      (def and def.color[2] or 1),
+                                      (def and def.color[3] or 1),
+                                      0.45 + 0.30*pulse)
+                love.graphics.circle("line", cx, cy, rr + 6)
+            end
+            -- shadow
+            love.graphics.setColor(0, 0, 0, 0.65)
+            love.graphics.circle("fill", cx + 2, cy + 3, rr)
+            -- fill
+            if node.visited then
+                love.graphics.setColor(0.20, 0.18, 0.18, 1)
+            elseif node.type == "start" then
+                love.graphics.setColor(0.20, 0.55, 0.95, 1)
+            elseif node.type == "boss" then
+                love.graphics.setColor(0.55, 0.05, 0.10, 1)
+            elseif reachable then
+                love.graphics.setColor(0.18, 0.16, 0.22, 1)
+            else
+                love.graphics.setColor(0.10, 0.10, 0.14, 1)
+            end
+            love.graphics.circle("fill", cx, cy, rr)
+            -- border
+            local cr, cg, cb = 0.55, 0.55, 0.65
+            if def then cr, cg, cb = def.color[1], def.color[2], def.color[3] end
+            if not reachable and not node.visited and node.type ~= "start" and node.type ~= "boss" then
+                cr, cg, cb = cr*0.45, cg*0.45, cb*0.45
+            end
+            love.graphics.setColor(cr, cg, cb, 1)
+            love.graphics.setLineWidth(reachable and 3 or 2)
+            love.graphics.circle("line", cx, cy, rr)
+            love.graphics.setLineWidth(1)
+            -- icon + label
+            love.graphics.setFont(Font.new(node.type == "boss" and 30 or 22))
+            love.graphics.setColor(1, 1, 1, node.visited and 0.55 or 1)
+            local icon = (def and def.icon) or "•"
+            if node.type == "start" then icon = "★" end
+            love.graphics.printf(icon, cx - rr, cy - 14, rr*2, "center")
+            -- name underneath (smaller)
+            love.graphics.setFont(Font.new(11))
+            local nameCol = (def and def.color) or {0.9, 0.9, 0.9}
+            love.graphics.setColor(nameCol[1], nameCol[2], nameCol[3], reachable and 1 or 0.55)
+            love.graphics.printf((def and def.name) or "", cx - 60, cy + rr + 6, 120, "center")
+            -- visited check
+            if node.visited and node ~= cur then
+                love.graphics.setFont(Font.new(20))
+                love.graphics.setColor(0.55, 0.95, 0.55, 0.85)
+                love.graphics.printf("✓", cx - rr, cy - 14, rr*2, "center")
+            end
+            -- current marker arrow
+            if node == cur then
+                local b = 8 + math.sin(time*5)*2
+                love.graphics.setColor(1, 0.95, 0.30, 1)
+                love.graphics.polygon("fill",
+                    cx, cy - rr - 14 - b,
+                    cx - 8, cy - rr - 4 - b,
+                    cx + 8, cy - rr - 4 - b)
+            end
+        end
+    end
+
+    -- Hover tooltip
+    if game.mapHover then
+        local mxh = game.mapHover
+        local node = m.layers[mxh.layer][mxh.idx]
+        local def  = NODE_TYPES[node.type]
+        local mxs, mys = Screen.mouse()
+        local tw = 220
+        local th = 78
+        local tx = math.min(W - tw - 12, mxs + 16)
+        local ty = math.min(H - th - 12, mys + 16)
+        love.graphics.setColor(0.06, 0.05, 0.10, 0.95)
+        love.graphics.rectangle("fill", tx, ty, tw, th, 6, 6)
+        love.graphics.setColor(def and def.color[1] or 1,
+                              def and def.color[2] or 1,
+                              def and def.color[3] or 1, 0.85)
+        love.graphics.setLineWidth(2)
+        love.graphics.rectangle("line", tx, ty, tw, th, 6, 6)
+        love.graphics.setLineWidth(1)
+        love.graphics.setFont(Font.new(18))
+        love.graphics.setColor(1, 0.95, 0.85, 1)
+        love.graphics.printf((def and def.name) or "?", tx + 8, ty + 6, tw - 16, "left")
+        love.graphics.setFont(Font.new(12))
+        love.graphics.setColor(0.78, 0.78, 0.85, 0.95)
+        local desc = ({
+            combat   = "잡몹들과 전투. 보상: 일반 두루마리.",
+            elite    = "강한 정예와 전투. 보상: 빛나는 두루마리.",
+            event    = "수상한 제단. 운에 맡겨라.",
+            shop    = "떠돌이 상인이 있다.",
+            treasure = "함정 + 보물상자.",
+            rest     = "체력을 30% 회복한다.",
+            boss     = "이 층의 지배자. 진행 불가.",
+        })[node.type] or ""
+        love.graphics.printf(desc, tx + 8, ty + 30, tw - 16, "left")
+    end
+end
+
+-- Screen-space draw of the boss 전음 line. Called from Game.draw AFTER the
+-- world transform pops so the text is HUD-anchored. Lives on `game` so
+-- Game.draw doesn't have to capture extra locals.
+game.drawTelepath = function()
+    if not boss or not boss.telepath then return end
+    local tp = boss.telepath
+    local frac = tp.t / tp.T            -- 1 → 0 over the line lifetime
+    if frac <= 0 then return end
+    -- Bright while frac > hold/T, then fades down.
+    local holdFrac = (tp.hold or 0) / tp.T
+    local alpha
+    if frac > holdFrac then
+        alpha = 1.0
+    else
+        local k = math.max(0, frac / math.max(0.0001, holdFrac))
+        alpha = k
+    end
+    local cx, cy = W/2, H*0.30
+
+    -- Backing band — broad dark gradient so the line reads on any background
+    local bandH = 110
+    for i = 0, bandH do
+        local t = i / bandH
+        local edge = 1 - math.abs(0.5 - t) * 2
+        local a = alpha * 0.55 * edge
+        love.graphics.setColor(0.04, 0.02, 0.06, a)
+        love.graphics.rectangle("fill", 0, cy - bandH*0.5 + i, W, 1)
+    end
+
+    -- Two faint glitch ghosts behind the main text (red+cyan offset)
+    local r, g, b = tp.color[1], tp.color[2], tp.color[3]
+    local time = love.timer.getTime()
+    local jitter = (1 - alpha) * 6 + math.sin(time*40) * 1.5
+
+    love.graphics.setFont(Font.new(48))
+    local label = tp.text or ""
+    local tx, ty = -W/2, -28
+    -- Pulse scale: punches in slightly when first appearing, settles to 1.
+    local appearK = math.min(1, (tp.T - tp.t) / 0.20)
+    local sc = 1.0 + (1 - appearK) * 0.35
+
+    love.graphics.push()
+    love.graphics.translate(cx, cy)
+    love.graphics.scale(sc, sc)
+
+    -- glitch under-ghosts
+    love.graphics.setColor(0.05, 0.85, 1.00, alpha*0.30)
+    love.graphics.printf(label, tx + jitter, ty, W, "center")
+    love.graphics.setColor(1.00, 0.10, 0.20, alpha*0.30)
+    love.graphics.printf(label, tx - jitter, ty + 1, W, "center")
+
+    -- bold black backdrop for legibility
+    love.graphics.setColor(0, 0, 0, alpha*0.85)
+    for ox = -2, 2 do
+        for oy = -2, 2 do
+            if ox ~= 0 or oy ~= 0 then
+                love.graphics.printf(label, tx + ox, ty + oy, W, "center")
+            end
+        end
+    end
+
+    -- main text
+    local glow = 0.55 + 0.45 * math.sin(time * 6)
+    love.graphics.setColor(r * (0.85 + glow*0.20),
+                          g * (0.85 + glow*0.20),
+                          b * (0.85 + glow*0.20), alpha)
+    love.graphics.printf(label, tx, ty, W, "center")
+
+    love.graphics.pop()
+
+    -- subtitle ([좌-우-좌] etc.) — slightly smaller, just under the line
+    if tp.sub then
+        love.graphics.setFont(Font.new(20))
+        love.graphics.setColor(0, 0, 0, alpha*0.85)
+        love.graphics.printf(tp.sub, 1, cy + 36, W, "center")
+        love.graphics.setColor(r*0.9, g*0.9, b*0.9, alpha*0.85)
+        love.graphics.printf(tp.sub, 0, cy + 35, W, "center")
+    end
+
+    -- corner brackets that pulse in with the line
+    local bw = 220 + math.sin(time*8) * 8
+    local by = cy
+    love.graphics.setColor(r, g, b, alpha*0.85)
+    love.graphics.setLineWidth(2)
+    love.graphics.line(W/2 - bw, by - 36, W/2 - bw + 24, by - 36)
+    love.graphics.line(W/2 - bw, by - 36, W/2 - bw,      by - 16)
+    love.graphics.line(W/2 + bw, by + 36, W/2 + bw - 24, by + 36)
+    love.graphics.line(W/2 + bw, by + 36, W/2 + bw,      by + 16)
+    love.graphics.setLineWidth(1)
+end
+
 -- Jump-through platform collision. Lives on `game` so Game.update can call
 -- it without referencing `terrain` / `Fx` / `SS` directly — Game.update is
 -- already at Lua's 60-upvalue cap, and routing through a `game` method
@@ -3074,6 +4138,7 @@ game.platformCollide = function(prevFootY, dt)
                 if not pl.onGround and pl.vy > 320 then
                     Fx.runDust(pl.x-10, plt.y - 2, -120, -40)
                     Fx.runDust(pl.x+10, plt.y - 2,  120, -40)
+                    Sfx.play("land", {pitch = 0.95 + math.random()*0.20, volume = 0.55})
                 end
                 pl.y           = plt.y - pl.size
                 pl.vy          = 0
@@ -3089,6 +4154,13 @@ end
 
 function Game.update(dt)
     if ui.open then return end  -- menu open → game paused
+    -- Map mode: dungeon entry replaces the side-scroll world with a layer
+    -- graph. The map updater handles hover + advance; clicks come in via
+    -- Game.mousepressed → game.mapClick.
+    if game.mode == "map" then
+        game.updateMap(dt)
+        return
+    end
     -- hit-stop: brief global freeze right after damaging hits, so the
     -- impact frame stays visible and weighty before knockback resumes.
     if game.hitStop > 0 then
@@ -3384,6 +4456,7 @@ function Game.update(dt)
         if not pl.onGround and pl.vy > 320 then
             Fx.runDust(pl.x-10, GROUND_Y - 2, -120, -40)
             Fx.runDust(pl.x+10, GROUND_Y - 2,  120, -40)
+            game.sfx("land", 0.85 + math.random()*0.20, 0.55)
         end
         pl.y = GROUND_Y - pl.size
         pl.vy = 0
@@ -3497,6 +4570,11 @@ function Game.update(dt)
         if parry.timer <= 0 then parry.active=false end
     end
 
+    -- Ambient atmospheric particles (leaves, embers, motes). Routed via
+    -- a `game` helper so Game.update doesn't have to capture cam/terrain
+    -- as additional upvalues.
+    game.tickAmbient(dt)
+
     -- ── Room: hazards / clear conditions / portals ───────────────
     game.titleT  = math.max(0, game.titleT - dt)
     game.portalCD= math.max(0, game.portalCD - dt)
@@ -3522,7 +4600,19 @@ function Game.update(dt)
             if dx*dx + dy*dy < (pk.r + pl.size)^2 then
                 pk.taken = true
                 pk.openT = 1.6
-                if pk.kind == "altar" then
+                if pk.kind == "rest" then
+                    -- Campfire heal: restore 30% of max HP, capped to max.
+                    local heal = math.floor(pl.maxHp * 0.30)
+                    pl.hp = math.min(pl.maxHp, pl.hp + heal)
+                    game.toasts[#game.toasts+1] = {
+                        text = "체력 +"..heal.." 회복!",
+                        r=0.55, g=1, b=0.65, t=2.4, T=2.4,
+                    }
+                    -- Mark room cleared so the return portal is the only thing
+                    -- left to do (already added on load). Saving the flag also
+                    -- prevents the boss-room post-cleared cleanup branches.
+                    game.cleared = true
+                elseif pk.kind == "altar" then
                     -- Altar rolls and applies a random buff/debuff in one go;
                     -- the helper pushes its own toast describing the outcome.
                     game.altarRoll()
@@ -3542,6 +4632,7 @@ function Game.update(dt)
                 end
                 Fx.flash(1, 0.92, 0.45, 0.30, 0.18)
                 Fx.shake(8, 0.12)
+                game.sfx("pickup", 1.0, 0.85)
                 for i = 1, 18 do
                     local ba = math.random()*math.pi*2
                     local sp = 100 + math.random()*220
@@ -3602,6 +4693,7 @@ function Game.update(dt)
             if dx*dx+dy*dy < (p.r+pl.size)*(p.r+pl.size) then
                 local tg = p.target
                 Fx.flash(0.6,0.8,1,0.40,0.18)
+                game.sfx("portal", 1.0, 0.75)
                 loadRoom(tg.area, tg.key, tg.floor or game.floor)
                 return
             end
@@ -3645,7 +4737,72 @@ function Game.update(dt)
             local toPl = math.atan2(edy, edx)
             local atk = e.atk
 
-            if atk.state == "idle" then
+            -- ── Bomber: kamikaze charger ──
+            -- Sprints toward the player. Detonates on contact OR when its
+            -- internal fuse hits 0. Detonation does AOE damage and self-kill.
+            if e.kind == "bomber" and not e.dead then
+                e.fuse = (e.fuse or 4) - dt
+                local sgn = (pl.x > e.x) and 1 or -1
+                e.vx = e.vx*0.86 + sgn * 280 * dt
+                e.vy = 0
+                -- pulse spawn ember every few frames
+                if math.random() < dt*30 then
+                    Fx.particle(e.x + (math.random()-0.5)*10,
+                        e.y - e.size*0.6, (math.random()-0.5)*40,
+                        -40 - math.random()*40, 0.40, 3,
+                        1.0, 0.55 + math.random()*0.30, 0.20, 1.0)
+                end
+                local explode = (e.fuse <= 0) or (edist < pl.size + e.size + 4)
+                if explode then
+                    e.dead = true; e.respawn = 2.2
+                    game.stats.kills = game.stats.kills + 1
+                    Fx.shake(28, 0.32)
+                    Fx.flash(1, 0.55, 0.20, 0.45, 0.25)
+                    game.sfx("boom", 0.95, 1.0)
+                    for k = 1, 28 do
+                        local ka = math.random()*math.pi*2
+                        Fx.particle(e.x, e.y - e.size*0.5,
+                            math.cos(ka)*220, math.sin(ka)*220 - 80,
+                            0.55, 5+math.random()*4, 1.0, 0.55, 0.20, 1.0)
+                    end
+                    if pl.invTimer <= 0 and not pl.dead and edist < 100 then
+                        damagePlayer(18, toPl)
+                    end
+                end
+                -- e.x/e.y advance is the unconditional block after this chain
+            -- ── Wraith: blink-assassin ──
+            -- Walks toward the player. Periodically vanishes (afterimage) and
+            -- reappears just behind them, immediately swinging.
+            elseif e.kind == "wraith" and not e.dead then
+                e.blinkT = (e.blinkT or 1.5) - dt
+                if e.blinkT <= 0 then
+                    -- teleport to the opposite side of the player
+                    local side = (pl.x < WORLD_W*0.5) and 1 or -1
+                    Fx.afterimage(e.x, e.y, e.size, 0.85, 0.30, 1.00)
+                    e.x = math.max(e.size, math.min(WORLD_W-e.size,
+                                    pl.x + side * (40 + math.random()*40)))
+                    e.blinkT = 2.0 + math.random()*1.5
+                    -- queue an immediate lunge
+                    atk.state = "telegraph"; atk.kind = "lunge"; atk.parryable = true
+                    atk.angle = (pl.x > e.x) and 0 or math.pi
+                    atk.timer = 0.30
+                    atk.maxTimer = 0.30
+                    e.parryGlow = 0.55
+                    game.sfx("swing", 1.30, 0.65)
+                else
+                    -- glide toward player on the floor
+                    local sgn = (pl.x > e.x) and 1 or -1
+                    e.vx = e.vx*0.86 + sgn * 160 * dt
+                    e.vy = 0
+                    -- shadow trail
+                    if math.random() < dt*8 then
+                        Fx.particle(e.x + (math.random()-0.5)*10,
+                            e.y - e.size*0.5, (math.random()-0.5)*30,
+                            -10 - math.random()*30, 0.40, 3,
+                            0.45, 0.20, 0.85, 0.85)
+                    end
+                end
+            elseif atk.state == "idle" then
                 -- per-kind idle movement
                 if e.kind == "archer" then
                     -- archer stays near home; only retreats if player gets close
@@ -4904,6 +6061,13 @@ end
 
 -- ── Draw ─────────────────────────────────────────────────────────
 function Game.draw()
+    -- Map mode: render the layer-graph via the helper, then bail. The helper
+    -- captures W/H/Font itself so Game.draw avoids the upvalues.
+    if game.mode == "map" then
+        love.graphics.setBackgroundColor(0.04, 0.03, 0.06)
+        game.drawMap()
+        return
+    end
     if terrain.kind == "dungeon" then
         love.graphics.setBackgroundColor(0.06,0.05,0.08)
     else
@@ -5115,6 +6279,131 @@ function Game.draw()
                         love.graphics.setColor(0.20, 0.20, 0.24, 1)
                         love.graphics.rectangle("fill", px-12, py-18, 24, 2)
                         love.graphics.rectangle("fill", px-12, py-8,  24, 2)
+                    elseif pp.kind == "tree" then
+                        -- shadow + trunk + canopy of overlapping discs
+                        love.graphics.setColor(0, 0, 0, 0.40)
+                        love.graphics.ellipse("fill", px, py, 26, 5, 10)
+                        local h = pp.h or 80
+                        love.graphics.setColor(0.30, 0.18, 0.10, 1)
+                        love.graphics.rectangle("fill", px-4, py-h, 8, h)
+                        -- canopy: dark backing, mid green, highlight
+                        love.graphics.setColor(0.10, 0.28, 0.10, 1)
+                        love.graphics.circle("fill", px,    py-h-2, 28)
+                        love.graphics.circle("fill", px-18, py-h+8, 22)
+                        love.graphics.circle("fill", px+18, py-h+6, 24)
+                        love.graphics.setColor(0.25, 0.55, 0.22, 1)
+                        love.graphics.circle("fill", px-4,  py-h-6, 22)
+                        love.graphics.circle("fill", px+12, py-h+2, 18)
+                        love.graphics.setColor(0.45, 0.78, 0.30, 0.9)
+                        love.graphics.circle("fill", px-2,  py-h-12, 12)
+                    elseif pp.kind == "house" then
+                        -- rectangular cottage with thatched roof + window
+                        local col = pp.color or {0.55, 0.32, 0.18}
+                        love.graphics.setColor(0, 0, 0, 0.45)
+                        love.graphics.ellipse("fill", px, py, 60, 6, 10)
+                        -- walls
+                        love.graphics.setColor(col[1]*0.55, col[2]*0.55, col[3]*0.55, 1)
+                        love.graphics.rectangle("fill", px-50, py-72, 100, 72)
+                        love.graphics.setColor(col[1], col[2], col[3], 1)
+                        love.graphics.rectangle("fill", px-48, py-70, 96, 4)
+                        -- door
+                        love.graphics.setColor(0.20, 0.12, 0.06, 1)
+                        love.graphics.rectangle("fill", px-12, py-36, 24, 36)
+                        love.graphics.setColor(0.35, 0.20, 0.10, 1)
+                        love.graphics.rectangle("fill", px-10, py-34, 20, 34)
+                        love.graphics.setColor(1.0, 0.85, 0.45, 0.85)
+                        love.graphics.rectangle("fill", px+5, py-22, 2, 3)  -- knob
+                        -- window (warm glow, soft pulse)
+                        local glow = 0.55 + 0.45*math.sin(love.timer.getTime()*1.5 + pp.x*0.01)
+                        love.graphics.setColor(0.06, 0.05, 0.04, 1)
+                        love.graphics.rectangle("fill", px-36, py-54, 18, 18)
+                        love.graphics.rectangle("fill", px+18, py-54, 18, 18)
+                        love.graphics.setColor(1.0, 0.78, 0.40, 0.55 + 0.30*glow)
+                        love.graphics.rectangle("fill", px-34, py-52, 14, 14)
+                        love.graphics.rectangle("fill", px+20, py-52, 14, 14)
+                        love.graphics.setColor(0.20, 0.12, 0.06, 1)
+                        love.graphics.rectangle("fill", px-27, py-54, 2, 18)
+                        love.graphics.rectangle("fill", px+27, py-54, 2, 18)
+                        love.graphics.rectangle("fill", px-36, py-46, 18, 2)
+                        love.graphics.rectangle("fill", px+18, py-46, 18, 2)
+                        -- roof (triangle)
+                        love.graphics.setColor(0.32, 0.18, 0.10, 1)
+                        love.graphics.polygon("fill",
+                            px-58, py-72, px+58, py-72, px+30, py-104, px-30, py-104)
+                        love.graphics.setColor(0.50, 0.28, 0.16, 1)
+                        love.graphics.polygon("fill",
+                            px-54, py-74, px+54, py-74, px+28, py-100, px-28, py-100)
+                        -- chimney
+                        love.graphics.setColor(0.24, 0.22, 0.20, 1)
+                        love.graphics.rectangle("fill", px+14, py-110, 8, 16)
+                        love.graphics.setColor(0.32, 0.28, 0.26, 1)
+                        love.graphics.rectangle("fill", px+13, py-110, 10, 3)
+                    elseif pp.kind == "flowers" then
+                        -- soft cluster of mixed-color blooms
+                        love.graphics.setColor(0, 0, 0, 0.30)
+                        love.graphics.ellipse("fill", px, py, 22, 3, 8)
+                        local FCOL = {{1.0,0.55,0.65}, {1.0,0.85,0.45}, {0.80,0.60,1.0}, {1.0,1.0,0.85}}
+                        for k = 0, 7 do
+                            local fx = px + (math.sin(pp.x*0.31 + k)*16)
+                            local fy = py - 3 - math.abs(math.cos(pp.x*0.13 + k)*4)
+                            local col = FCOL[(k % #FCOL) + 1]
+                            love.graphics.setColor(0.20, 0.40, 0.18, 1)
+                            love.graphics.rectangle("fill", fx, fy-6, 1, 6)
+                            love.graphics.setColor(col[1], col[2], col[3], 1)
+                            love.graphics.circle("fill", fx, fy-6, 2.5)
+                            love.graphics.setColor(1, 1, 0.85, 1)
+                            love.graphics.circle("fill", fx, fy-6, 0.8)
+                        end
+                    elseif pp.kind == "stall" then
+                        -- canopied market stall: counter + striped awning
+                        love.graphics.setColor(0, 0, 0, 0.45)
+                        love.graphics.ellipse("fill", px, py, 36, 5, 10)
+                        love.graphics.setColor(0.36, 0.22, 0.10, 1)
+                        love.graphics.rectangle("fill", px-30, py-26, 60, 26)  -- counter
+                        love.graphics.setColor(0.50, 0.30, 0.14, 1)
+                        love.graphics.rectangle("fill", px-30, py-26, 60, 3)
+                        love.graphics.setColor(0.30, 0.18, 0.08, 1)
+                        love.graphics.rectangle("fill", px-26, py-46, 4, 20)  -- L post
+                        love.graphics.rectangle("fill", px+22, py-46, 4, 20)  -- R post
+                        -- striped awning
+                        for s = 0, 5 do
+                            local sx = px - 30 + s*12
+                            local stripe = (s % 2 == 0)
+                            love.graphics.setColor(stripe and 0.92 or 0.55, 0.20, 0.20, 1)
+                            love.graphics.polygon("fill",
+                                sx, py-46, sx+12, py-46,
+                                sx+12-2, py-54, sx+2, py-54)
+                        end
+                        -- wares: little colored orbs on the counter
+                        love.graphics.setColor(1.0, 0.85, 0.30, 1)
+                        love.graphics.circle("fill", px-18, py-30, 3)
+                        love.graphics.setColor(0.55, 0.85, 1.0, 1)
+                        love.graphics.circle("fill", px-6, py-32, 4)
+                        love.graphics.setColor(1.0, 0.45, 0.55, 1)
+                        love.graphics.circle("fill", px+8, py-30, 3)
+                        love.graphics.setColor(0.85, 0.55, 1.0, 1)
+                        love.graphics.circle("fill", px+22, py-32, 4)
+                    elseif pp.kind == "campfire" then
+                        love.graphics.setColor(0, 0, 0, 0.45)
+                        love.graphics.ellipse("fill", px, py, 22, 4, 8)
+                        -- log ring
+                        love.graphics.setColor(0.30, 0.18, 0.10, 1)
+                        love.graphics.rectangle("fill", px-14, py-6, 28, 5)
+                        love.graphics.setColor(0.20, 0.12, 0.06, 1)
+                        love.graphics.rectangle("fill", px-14, py-6, 28, 1)
+                        -- flame (animated)
+                        local t  = love.timer.getTime()
+                        local fh = 18 + math.sin(t*9 + pp.x*0.03) * 3
+                        love.graphics.setColor(1.0, 0.60, 0.20, 0.85)
+                        love.graphics.polygon("fill",
+                            px-8, py-6, px+8, py-6,
+                            px+5, py-fh*0.6, px-5, py-fh*0.5)
+                        love.graphics.setColor(1.0, 0.85, 0.40, 1)
+                        love.graphics.polygon("fill",
+                            px-5, py-6, px+5, py-6,
+                            px+2, py-fh, px-2, py-fh*0.85)
+                        love.graphics.setColor(1, 1, 0.85, 1)
+                        love.graphics.circle("fill", px, py-fh*0.55, 2)
                     elseif pp.kind == "sign" and pp.lines then
                         -- Wooden post + plank with control hints. Drawn as
                         -- a tall sign so first-time players can read the
@@ -5363,6 +6652,63 @@ function Game.draw()
                 love.graphics.setFont(f)
                 local lw = f:getWidth(pk.label)
                 love.graphics.print(pk.label, math.floor(cx - lw/2), math.floor(cy - 50))
+            end
+        elseif pk.kind == "rest" then
+            -- Campfire: stones + animated flame + warm halo. Once "taken"
+            -- (heal applied), flame dies down to coals and the label hides.
+            local cx, cy = pk.x, pk.y
+            local consumed = pk.taken
+            local time = love.timer.getTime()
+            -- warm halo
+            local breath = 0.5 + 0.5*math.sin(time*2.6)
+            local haloA = consumed and (0.20 * math.max(0, pk.openT/1.6))
+                                    or (0.35 + 0.20*breath)
+            love.graphics.setColor(1.0, 0.55, 0.20, haloA)
+            love.graphics.circle("fill", cx, cy+4, 60 + 6*breath)
+            love.graphics.setColor(1.0, 0.85, 0.40, haloA*0.85)
+            love.graphics.circle("fill", cx, cy+4, 30 + 4*breath)
+            -- ground shadow
+            love.graphics.setColor(0, 0, 0, 0.45)
+            love.graphics.ellipse("fill", cx, cy+18, 26, 5, 8)
+            -- log ring
+            love.graphics.setColor(0.30, 0.18, 0.10, 1)
+            for k = -1, 1 do
+                love.graphics.rectangle("fill", cx-16 + k*4, cy+8 + k, 30 - math.abs(k)*4, 4)
+            end
+            -- stones
+            love.graphics.setColor(0.55, 0.55, 0.62, 1)
+            love.graphics.circle("fill", cx-18, cy+14, 4)
+            love.graphics.circle("fill", cx+16, cy+14, 4)
+            love.graphics.setColor(0.40, 0.40, 0.46, 1)
+            love.graphics.circle("fill", cx-22, cy+16, 3)
+            love.graphics.circle("fill", cx+22, cy+16, 3)
+            -- flame (alive while sealed; embers when consumed)
+            if not consumed then
+                local fh = 24 + math.sin(time*9)*4
+                love.graphics.setColor(1.0, 0.55, 0.20, 0.85)
+                love.graphics.polygon("fill",
+                    cx-12, cy+6, cx+12, cy+6,
+                    cx+6, cy-fh*0.6, cx-6, cy-fh*0.55)
+                love.graphics.setColor(1.0, 0.85, 0.40, 1)
+                love.graphics.polygon("fill",
+                    cx-7, cy+6, cx+7, cy+6,
+                    cx+3, cy-fh, cx-3, cy-fh*0.85)
+                love.graphics.setColor(1, 1, 0.85, 1)
+                love.graphics.circle("fill", cx, cy-fh*0.55, 3)
+            else
+                -- coals
+                love.graphics.setColor(0.65, 0.30, 0.10, 0.85)
+                love.graphics.rectangle("fill", cx-10, cy+4, 20, 4)
+                love.graphics.setColor(1.0, 0.55, 0.20, 0.55*breath)
+                love.graphics.rectangle("fill", cx-6, cy+4, 12, 2)
+            end
+            -- label
+            if not consumed and pk.label then
+                love.graphics.setColor(1.0, 0.85, 0.40, 0.92)
+                local f = Font.new(12)
+                love.graphics.setFont(f)
+                local lw = f:getWidth(pk.label)
+                love.graphics.print(pk.label, math.floor(cx - lw/2), math.floor(cy - 60))
             end
         end
     end
@@ -6295,6 +7641,11 @@ function Game.draw()
         end
     end
 
+    -- ── Boss 전음 (telepathy) line ──────────────────────────────
+    -- Drawn via game.drawTelepath so Game.draw doesn't add Font/boss as
+    -- additional upvalues (it's already at Lua's 60-upvalue cap).
+    game.drawTelepath()
+
     -- ── Boss HP bar — 3-phase layered/row stack ─────────────────
     -- Top: name + phase pips (●●○ etc).
     -- Middle: current row HP draining (recolored per-row from a cycling
@@ -6758,6 +8109,16 @@ function Game.keypressed(key)
         return  -- swallow gameplay keys while a menu is open
     end
 
+    if game.mode == "map" then
+        if key == "escape" or key == "backspace" then
+            -- Bail out of the dungeon entirely: back to town.
+            game.mode = "play"
+            loadRoom("town", "town", 1)
+            game.sfx("portal", 0.85, 0.7)
+        end
+        return
+    end
+
     if     key=="escape" or key=="backspace" then Game.goto("menu")
     elseif key=="down"                       then
         -- drop-through: pressing Down while standing on a jump-through
@@ -6781,6 +8142,10 @@ end
 function Game.mousepressed(x,y,button)
     if ui.open then
         ui.click(x, y, button)
+        return
+    end
+    if game.mode == "map" then
+        game.mapClick(x, y, button)
         return
     end
     -- side-scroll: mouse is for menus only — no LMB attack.
